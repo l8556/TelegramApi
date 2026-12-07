@@ -51,18 +51,18 @@ class Message(Send):
             }
         )
 
-    @staticmethod
-    def make_doc(message: str, name: str = 'message.txt') -> str:
+    def make_doc(self, message: str, name: str = 'message.txt', encoding: str = 'utf-8') -> str:
         """
-        Creates a text document with the given message.
+        Creates a text document with the given message in tmp_dir.
 
         :param message: The content to write in the document.
         :param name: The name of the document file. Default is 'message.txt'.
+        :param encoding: The encoding of the document file. Default is 'utf-8'.
         :return: The path to the created document.
         """
         doc_path = os.path.join(self.tmp_dir, name)
 
-        with open(doc_path, 'w') as file:
+        with open(doc_path, 'w', encoding=encoding) as file:
             file.write(message)
 
         return doc_path
