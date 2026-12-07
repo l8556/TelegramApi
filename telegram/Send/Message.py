@@ -35,7 +35,8 @@ class Message(Send):
         :param parse_mode: The parse mode for the message (e.g., 'Markdown', 'HTML'). Default is Config.DEFAULT_PARSE_MOD.
         :return: None
         """
-        print(message) if out_msg else ...
+        if out_msg:
+            TelegramRequests._log(message, style=None)
 
         if len(message) > self._MAX_MESSAGE_LENGTH:
             document_path = self.make_doc(message=message)
@@ -58,11 +59,12 @@ class Message(Send):
         :param message: The content to write in the document.
         :param name: The name of the document file. Default is 'message.txt'.
         :param encoding: The encoding of the document file. Default is 'utf-8'.
+            Characters the encoding cannot represent (e.g. lone surrogates) are written as backslash escapes.
         :return: The path to the created document.
         """
         doc_path = os.path.join(self.tmp_dir, name)
 
-        with open(doc_path, 'w', encoding=encoding) as file:
+        with open(doc_path, 'w', encoding=encoding, errors='backslashreplace') as file:
             file.write(message)
 
         return doc_path

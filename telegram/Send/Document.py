@@ -33,11 +33,12 @@ class Document(Send):
         :return: None
         """
 
-        self.requests.post(
-            'sendDocument',
-            data=self._generate_data(self.caption.prepare(caption), parse_mode or self._DEFAULT_PARSE_MOD),
-            files={ "document": open(self.prepare(document_path), 'rb') }
-        )
+        with open(self.prepare(document_path), 'rb') as document:
+            self.requests.post(
+                'sendDocument',
+                data=self._generate_data(self.caption.prepare(caption), parse_mode or self._DEFAULT_PARSE_MOD),
+                files={ "document": document }
+            )
 
     def prepare(self, doc_path: str) -> str:
         """

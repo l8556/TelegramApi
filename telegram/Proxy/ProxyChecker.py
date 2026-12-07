@@ -31,9 +31,9 @@ class ProxyChecker:
             return ProxyChecker._checked_proxies[proxy_key]
 
         try:
-            post(f"{Str.delete_last_slash(Config.API_HOST)}/", proxies=proxies)
+            post(f"{Str.delete_last_slash(Config.API_HOST)}/", proxies=proxies, timeout=Config.PROXY_CHECK_TIMEOUT)
             result = True
-        except RequestException:
+        except (RequestException, ValueError): # ValueError: proxy url that urllib cannot parse, e.g. '[' in password
             result = False
 
         ProxyChecker._checked_proxies[proxy_key] = result
