@@ -1027,6 +1027,57 @@ def test_deeply_nested_json_body_does_not_escape(
     assert lines[0].endswith(f": {prefix}{text[:CUT - len(prefix)]}...")
 
 
+# A body that json has parsed but str() cannot print. Python 3.14 limits the nesting by the stack size, and where
+# printing takes more stack than parsing (Linux), '[' * 100000 + ']' * 100000 passes the first and fails the second
+
+class Unprintable(list):
+    def __repr__(self) -> str:
+        raise RecursionError('maximum recursion depth exceeded while getting the repr of an object')
+
+
+UNPRINTABLE_TEXT = '{"ok": false, "result": [[[[]]]]}'
+
+UNPRINTABLE_BODIES = [
+    pytest.param(lambda: Unprintable(), id='list'),
+    pytest.param(lambda: {'ok': False, 'result': Unprintable()}, id='dict'),
+    pytest.param(lambda: {'ok': False, 'description': Unprintable()}, id='description'),
+]
+
+
+def unprintable_response(status_code: int, body) -> requests.Response:
+    result = response(status_code, text=UNPRINTABLE_TEXT, content_type='application/json')
+    result.json = lambda **kwargs: body
+    return result
+
+
+@pytest.mark.parametrize('make_body', UNPRINTABLE_BODIES)
+def test_parse_body_that_cannot_be_printed_returns_text(make_body):
+    result = TelegramRequests._parse_body(unprintable_response(502, make_body()))
+
+    assert list(result) == ['description']
+    assert result['description'] == UNPRINTABLE_TEXT
+
+
+@pytest.mark.parametrize('make_body', UNPRINTABLE_BODIES)
+@pytest.mark.parametrize('status_code, calls, sleeps, expected', [
+    (400, 1, [], False),
+    (502, 2, [1], True),
+    (429, 2, [12], True),  # no retry_after in the text: the default 10 + 2
+])
+def test_body_that_cannot_be_printed_does_not_escape(
+        make_requests, fake_post, clock, capsys, make_body, status_code, calls, sleeps, expected
+):
+    post = fake_post(unprintable_response(status_code, make_body()), response(200))
+
+    assert make_requests(interval=1).post('sendMessage', data={}) is expected
+
+    assert len(post.calls) == calls
+    assert clock.sleeps == sleeps
+    lines = output_lines(capsys)
+    assert len(lines) == 1
+    assert lines[0].endswith(f": HTTP {status_code}: {UNPRINTABLE_TEXT}")
+
+
 # 8. Secrets are not printed
 
 def test_token_is_not_printed_on_network_error(make_requests, fake_post, capsys):

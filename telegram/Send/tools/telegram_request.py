@@ -256,13 +256,15 @@ class TelegramRequests:
     def _parse_body(response: requests.Response) -> dict:
         """
         Parses the response body. Non-JSON bodies, e.g. an HTML 502 page of a proxy, become {'description': text}.
+        So do bodies nested too deep: json may still parse a nesting that str() cannot print.
         """
         try:
             body = response.json()
+            text = str(body)
         except (ValueError, RecursionError):
             return {'description': response.text}
 
-        return body if isinstance(body, dict) else {'description': str(body)}
+        return body if isinstance(body, dict) else {'description': text}
 
     @staticmethod
     def _get_retry_after(body: dict, default: int = 10) -> float:
