@@ -1,16 +1,23 @@
-[tool.poetry]
+[project]
 name = "telegram"
 version = "2.0"
 description = ""
-authors = ["l02 <l8556@outlook.com>"]
+authors = [{ name = "l02", email = "l8556@outlook.com" }]
 readme = "README.md"
+requires-python = ">=3.7"
+dependencies = [
+    "requests",
+    "rich",
+]
 
-[tool.poetry.dependencies]
-python = "^3.7"
-requests = "*"
-rich = "*"
+[dependency-groups]
+dev = [
+    "pytest",
+]
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
 
 [build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+requires = ["hatchling"]
+build-backend = "hatchling.build"

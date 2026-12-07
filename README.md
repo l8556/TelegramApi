@@ -56,3 +56,21 @@ Or you can use the `~/.telegram/proxy.json` file with the configuration:
   "port": "proxy_port"
 }
 ```
+
+## Development
+
+The project uses [uv](https://docs.astral.sh/uv/).
+Install the dependencies, including the dev group with pytest:
+
+```bash
+uv sync
+```
+
+Run the tests:
+
+```bash
+uv run pytest
+```
+
+The black-hole network tests take about 30 seconds.
+Set `TELEGRAM_SKIP_BLACKHOLE=1` to skip them.
