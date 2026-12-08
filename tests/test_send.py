@@ -720,6 +720,32 @@ def test_media_group_without_files_echoes_the_message(log_calls, echo_calls, cap
     assert capsys.readouterr().out == text + '\n'
 
 
+@pytest.mark.parametrize('make_paths', [
+    lambda: [], lambda: (), lambda: None, lambda: iter([]), lambda: (path for path in []),
+    lambda: map(str, []), lambda: filter(None, [])
+], ids=['list', 'tuple', 'None', 'iterator', 'generator', 'map', 'filter'])
+def test_media_group_without_files_in_any_iterable_sends_the_message(capsys, make_paths):
+    """
+    An iterator that yields nothing is not falsy: a report without files must still say so in the chat.
+    """
+    fake = FakeRequests(True)
+
+    MediaGroup(fake).send(make_paths(), caption='nightly')
+
+    assert [(call.mode, call.data['text']) for call in fake.calls] == [('sendMessage', 'No files to send. nightly')]
+    assert capsys.readouterr().out == 'No files to send. nightly\n'
+
+
+def test_media_group_takes_files_from_a_generator(tmp_path):
+    fake = FakeRequests(True)
+    paths = make_files(tmp_path, CHUNK + 2)
+
+    MediaGroup(fake).send((path for path in paths), caption='nightly')
+
+    assert [call.mode for call in fake.calls] == ['sendMediaGroup'] * 2
+    assert [len(call.files) for call in fake.calls] == [CHUNK, 2]
+
+
 def test_media_group_chunk_warning_goes_through_log(tmp_path, log_calls, capsys):
     fake = FakeRequests(False, True, False)
 

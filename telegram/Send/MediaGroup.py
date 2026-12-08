@@ -42,7 +42,8 @@ class MediaGroup(Send):
         TelegramRequests.post() call, which does all the retries within its own time limit (max_send_time).
         A chunk that fails is skipped and the next one is sent. Opened files are closed after every chunk.
 
-        :param document_paths: List of paths to the documents to be sent.
+        :param document_paths: Paths to the documents to be sent: a list or any other iterable.
+            Without paths a message that there are no files is sent instead.
         :param caption: The caption for the media group. Default is None.
         :param media_type: The type of media (e.g., 'document', 'photo'). Default is 'document'.
         :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML'). Default is Config.DEFAULT_PARSE_MOD.
@@ -51,10 +52,10 @@ class MediaGroup(Send):
         :return: None
         """
 
+        document_paths = list(document_paths or [])  # an iterator that yields nothing is not falsy
+
         if not document_paths:
             return self.message.send(f"No files to send. {caption if caption else ''}", out_msg=True)
-
-        document_paths = list(document_paths)
 
         if caption and len(caption) > self._MAX_CAPTCHA_LENGTH:
             try:
