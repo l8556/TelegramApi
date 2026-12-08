@@ -1,7 +1,7 @@
 [project]
 name = "telegram"
-version = "2.0"
-description = ""
+version = "3.0.0"
+description = "Sends messages, documents and media groups through the Telegram Bot API"
 authors = [{ name = "l02", email = "l8556@outlook.com" }]
 readme = "README.md"
 requires-python = ">=3.10"
