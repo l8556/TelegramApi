@@ -1,20 +1,33 @@
 name: Tests
 on:
   pull_request:
+  push:
+    branches:
+      - master
   workflow_dispatch:
 jobs:
   pytest:
-    name: pytest (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: pytest (Python ${{ matrix.python-version }}${{ matrix.suffix }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
+        os:
+          - ubuntu-latest
         python-version:
           - "3.10"
           - "3.11"
           - "3.12"
           - "3.13"
           - "3.14"
+        include:  # the tests have expectations that hold only on Windows
+          - os: windows-latest
+            python-version: "3.10"
+            suffix: ", Windows"
+          - os: windows-latest
+            python-version: "3.14"
+            suffix: ", Windows"
     steps:
       - uses: actions/checkout@v7
       - name: Set up uv and Python ${{ matrix.python-version }}
@@ -27,6 +40,7 @@ jobs:
         run: uv run --frozen pytest -ra | tee pytest.log
       - name: Show the failed tests in the summary of the checks
         if: failure()
+        shell: bash
         run: >-
           grep -E '^(FAILED|ERROR) ' pytest.log 2>/dev/null
           | sed 's/^/::error title=pytest::/' || true
