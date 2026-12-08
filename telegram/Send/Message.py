@@ -31,12 +31,12 @@ class Message(Send):
         Sends a message. If the message length exceeds the maximum allowed, it sends it as a document.
 
         :param message: The message to send.
-        :param out_msg: If True, prints the message to standard output. Default is False.
+        :param out_msg: If True, prints the message to standard output as it is. Default is False.
         :param parse_mode: The parse mode for the message (e.g., 'Markdown', 'HTML'). Default is Config.DEFAULT_PARSE_MOD.
         :return: None
         """
         if out_msg:
-            TelegramRequests._log(message, style=None)
+            TelegramRequests._echo(message)
 
         if len(message) > self._MAX_MESSAGE_LENGTH:
             document_path = self.make_doc(message=message)

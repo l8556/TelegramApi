@@ -8,6 +8,7 @@ the real_requests fixture: to a closed port of 127.0.0.1, and a connection to an
 
 Every line of the send path is printed by TelegramRequests._log: the log_calls fixture records its calls,
 and cp1252_stdout gives a stdout that cannot encode Cyrillic or emoji, like Windows output redirected to a file.
+The echo of a message (out_msg=True) is printed by TelegramRequests._echo, as it is: echo_calls records it.
 """
 import builtins
 import importlib
@@ -113,6 +114,22 @@ def log_calls(monkeypatch):
         return real_log(*args, **kwargs)
 
     monkeypatch.setattr(TelegramRequests, '_log', staticmethod(_log))
+    return calls
+
+
+@pytest.fixture
+def echo_calls(monkeypatch):
+    """
+    Records the text of every TelegramRequests._echo call and lets it print.
+    """
+    calls = []
+    real_echo = TelegramRequests._echo
+
+    def _echo(text):
+        calls.append(text)
+        return real_echo(text)
+
+    monkeypatch.setattr(TelegramRequests, '_echo', staticmethod(_echo))
     return calls
 
 
@@ -692,14 +709,14 @@ def test_media_group_without_files_sends_a_message():
     assert 'nightly' in fake.calls[0].data['text']
 
 
-def test_media_group_without_files_echoes_the_message_through_log(log_calls, capsys):
+def test_media_group_without_files_echoes_the_message(log_calls, echo_calls, capsys):
     fake = FakeRequests(True)
 
     MediaGroup(fake).send([], caption=RICH_SYNTAX)
 
     text = 'No files to send. ' + RICH_SYNTAX
     assert [call.data['text'] for call in fake.calls] == [text]
-    assert log_calls == [(text, None)]
+    assert (echo_calls, log_calls) == ([text], [])
     assert capsys.readouterr().out == text + '\n'
 
 
@@ -852,19 +869,32 @@ def test_message_short_text_is_sent_as_message():
 
 
 @pytest.mark.parametrize('length', [len(RICH_SYNTAX), Config.MAX_MESSAGE_LENGTH + 1], ids=['message', 'document'])
-def test_message_out_msg_echoes_the_text_literally_through_log(tmp_path, log_calls, capsys, length):
+def test_message_out_msg_echoes_the_text_literally(tmp_path, log_calls, echo_calls, capsys, length):
     message = '.' * (length - len(RICH_SYNTAX)) + RICH_SYNTAX
     fake = FakeRequests(True)
 
     Message(fake, str(tmp_path)).send(message, out_msg=True)
 
-    assert log_calls == [(message, None)]
+    assert (echo_calls, log_calls) == ([message], [])
     assert capsys.readouterr().out == message + '\n'  # no markup, emoji, doubled backslash or colour codes
     assert len(fake.calls) == 1
     if length <= Config.MAX_MESSAGE_LENGTH:
         assert fake.calls[0].data['text'] == message
     else:
         assert text_of(fake.calls[0].contents['document']) == message
+
+
+def test_message_out_msg_keeps_tabs_and_control_characters(tmp_path, capsys):
+    """
+    The echo is what the builtin print writes: rich would expand the tabs and drop CR, BEL, BS, VT and FF.
+    """
+    message = 'name\tresult\r\nfile.docx\tpassed\x07\x08\x0b\x0c end   '
+    fake = FakeRequests(True)
+
+    Message(fake, str(tmp_path)).send(message, out_msg=True)
+
+    assert capsys.readouterr().out == message + '\n'
+    assert [call.data['text'] for call in fake.calls] == [message]
 
 
 def test_message_without_out_msg_prints_nothing(tmp_path, log_calls, capsys):
@@ -901,20 +931,29 @@ def test_message_out_msg_on_cp1252_stdout_escapes_what_it_cannot_encode(tmp_path
 
 
 def test_message_out_msg_falls_back_to_ascii_print(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(
-        request_module._LogConsole, 'print', failing(UnicodeEncodeError('charmap', u'Ё', 0, 1, 'undefined'))
-    )
+    real_print = builtins.print
+    printed = []
+
+    def _print(*args, **kwargs):
+        printed.append(args)
+        if len(printed) == 1:  # stdout reports an encoding it does not have: the text as it is cannot be written
+            raise UnicodeEncodeError('charmap', u'Ё', 0, 1, 'undefined')
+        return real_print(*args, **kwargs)
+
     fake = FakeRequests(True)
     message = u'Отчёт ✅ [bold]готов[/bold]'
+    escaped = message.encode('ascii', 'backslashreplace').decode('ascii')
 
-    Message(fake, str(tmp_path)).send(message, out_msg=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, 'print', _print)
+        Message(fake, str(tmp_path)).send(message, out_msg=True)
 
-    assert capsys.readouterr().out == message.encode('ascii', 'backslashreplace').decode('ascii') + '\n'
+    assert printed == [(message,), (escaped,)]
+    assert capsys.readouterr().out == escaped + '\n'
     assert [call.data['text'] for call in fake.calls] == [message]
 
 
 def test_message_out_msg_with_failing_output_still_sends(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(request_module._LogConsole, 'print', failing(OSError(22, 'Invalid argument')))
     fake = FakeRequests(True)
 
     with monkeypatch.context() as patch:
@@ -923,6 +962,45 @@ def test_message_out_msg_with_failing_output_still_sends(tmp_path, monkeypatch, 
 
     assert [call.data['text'] for call in fake.calls] == [u'Отчёт']
     assert capsys.readouterr().out == ''
+
+
+class FailsOnce(io.RawIOBase):
+    """
+    A raw stream whose first write fails when the text is already in the buffer of the stream above it,
+    like a disk that is full for a moment.
+    """
+
+    def __init__(self):
+        super(FailsOnce, self).__init__()
+        self.written = b''
+        self.failed = False
+
+    def writable(self):
+        return True
+
+    def write(self, block):
+        if not self.failed:
+            self.failed = True
+            raise OSError(28, 'No space left on device')
+        self.written += bytes(block)
+        return len(block)
+
+
+def test_message_out_msg_is_not_printed_again_after_an_error_of_stdout(tmp_path, monkeypatch):
+    """
+    The text is in the buffer of stdout when the write fails: a second print would put it there twice.
+    """
+    raw = FailsOnce()
+    stdout = io.TextIOWrapper(io.BufferedWriter(raw), encoding='utf-8', line_buffering=True)
+    fake = FakeRequests(True)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, 'stdout', stdout)
+        Message(fake, str(tmp_path)).send('report line 1', out_msg=True)
+        stdout.flush()
+
+    assert raw.written.count(b'report line 1') == 1
+    assert [call.data['text'] for call in fake.calls] == ['report line 1']
 
 
 def test_message_of_max_length_is_sent_as_message(tmp_path):

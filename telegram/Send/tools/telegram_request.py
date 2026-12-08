@@ -493,6 +493,27 @@ class TelegramRequests:
             except Exception:
                 pass
 
+    @staticmethod
+    def _echo(text: str) -> None:
+        """
+        Prints the text to stdout as it is, with its tabs, carriage returns and control characters.
+        Like _log, it backslash-escapes the characters that stdout cannot encode and never breaks the send.
+
+        :param text: The text to print.
+        """
+        text = str(text)
+
+        try:
+            encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+            builtins.print(text.encode(encoding, 'backslashreplace').decode(encoding))
+        except OSError:
+            pass  # Nobody reads stdout, or it failed with the text in its buffer: a second print could repeat it
+        except Exception:
+            try:
+                builtins.print(text.encode('ascii', 'backslashreplace').decode('ascii'))
+            except Exception:
+                pass
+
     @classmethod
     def _parse_body(cls, response: requests.Response) -> dict:
         """
