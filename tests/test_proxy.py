@@ -153,6 +153,10 @@ def test_proxy_configs_formats_integer_port(check):
 
 
 def test_proxy_configs_puts_credentials_into_url_as_is(check):
+    """
+    Pins a known defect: the login and the password are not percent-encoded, so '#', '/', '?' or '[' in them
+    give a url that cannot be used.
+    """
     configs = Proxy('dom\\user', 'p@ss:word', 'proxy.local', '80').configs
 
     assert configs['https'] == 'http://dom\\user:p@ss:word@proxy.local:80'
@@ -196,6 +200,10 @@ def test_explicit_existing_path_is_used_before_default_file(tmp_path, default_fi
 
 
 def test_missing_explicit_path_falls_back_to_default_file_silently(tmp_path, default_file, capsys):
+    """
+    Pins a known defect: a proxy file that was asked for and does not exist is replaced by the default file
+    without a word.
+    """
     write_json(default_file, CONFIG)
 
     assert ProxyFile(str(tmp_path / 'missing.json'))._proxy_file == str(default_file)
@@ -239,6 +247,9 @@ def test_non_str_path_without_default_file_gives_none_and_message(capsys):
 
 
 def test_pathlib_path_is_not_taken_as_explicit_path(tmp_path, default_file):
+    """
+    Pins a known defect: a pathlib.Path is ignored, only a str is taken as the path of the proxy file.
+    """
     write_json(default_file, CONFIG)
     path = pathlib.Path(write_json(tmp_path / 'my_proxy.json', CONFIG))
 
@@ -394,6 +405,9 @@ def test_get_configs_caches_invalid_config_and_prints_error_once(tmp_path, capsy
 
 
 def test_get_configs_caches_unreachable_proxy(tmp_path, checker_post):
+    """
+    Pins a known defect: one failed check switches the proxy off until the process ends.
+    """
     checker_post.failing.add(PROXY_URL)
     path = write_json(tmp_path / 'proxy.json', CONFIG)
 

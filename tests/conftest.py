@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import pytest
+from urllib3.util import connection as urllib3_connection
 
 from telegram.Proxy import ProxyFile
 from telegram.Proxy.ProxyChecker import ProxyChecker
@@ -7,6 +8,8 @@ from telegram.Send.tools import TelegramRequests
 
 TOKEN = '123456789:TEST-token_secret-VALUE'
 CHAT_ID = '-1001234567890'
+# The real TelegramRequests._get_proxies: the no_real_proxy fixture replaces it in every test
+REAL_GET_PROXIES = TelegramRequests.__dict__['_get_proxies']
 
 
 @pytest.fixture(autouse=True)
@@ -18,6 +21,31 @@ def no_real_proxy(monkeypatch):
     monkeypatch.setattr(ProxyFile, '_checked_files', {})
     monkeypatch.setattr(ProxyFile, '_checked_paths', {})
     monkeypatch.setattr(ProxyChecker, '_checked_proxies', {})
+
+
+@pytest.fixture(autouse=True)
+def loopback_only(monkeypatch):
+    """
+    Fails a test that connects to any host but 127.0.0.1. The tests with real sockets talk to local servers
+    only: a mistake in a test or in the code must not send the fake token and megabytes of files to Telegram.
+    """
+    real_create_connection = urllib3_connection.create_connection
+
+    def _create_connection(address, *args, **kwargs):
+        if address[0] != '127.0.0.1':
+            raise AssertionError(f"A test connected to {address}")
+        return real_create_connection(address, *args, **kwargs)
+
+    monkeypatch.setattr(urllib3_connection, 'create_connection', _create_connection)
+
+
+@pytest.fixture(autouse=True)
+def wide_console(monkeypatch):
+    """
+    Proxy, ProxyFile and Auth print through rich's global print, which wraps lines at the console width.
+    A wide console keeps every message on one line, whatever COLUMNS is outside.
+    """
+    monkeypatch.setenv('COLUMNS', '300')
 
 
 @pytest.fixture

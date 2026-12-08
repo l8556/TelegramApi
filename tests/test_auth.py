@@ -191,6 +191,9 @@ def test_directories_named_token_and_chat_are_skipped_for_env(home, monkeypatch)
 
 
 def test_blank_files_give_empty_strings_without_env_fallback(home, monkeypatch, capsys):
+    """
+    Pins a known defect: a blank token file hides the token of the environment.
+    """
     write_credentials(home, token=' \n', chat_id='')
     set_env(monkeypatch)
 
@@ -201,6 +204,9 @@ def test_blank_files_give_empty_strings_without_env_fallback(home, monkeypatch, 
 
 
 def test_non_utf8_token_file_raises_unicode_decode_error(home):
+    """
+    Pins a known defect: a token file in UTF-16, as Windows PowerShell 5.1 writes it, makes Auth() raise.
+    """
     write_file(home, 'token', FILE_TOKEN.encode('utf-16'))
 
     with pytest.raises(UnicodeDecodeError):

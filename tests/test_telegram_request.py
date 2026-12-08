@@ -3314,6 +3314,64 @@ def test_bad_max_request_attempts_of_a_call_raises_value_error_before_any_reques
     assert post.calls == []
 
 
+@pytest.mark.parametrize('max_send_time', [0, -5])
+def test_send_time_that_has_run_out_makes_no_request(make_requests, fake_post, capsys, max_send_time):
+    """
+    The constructor does not take such a value, but the attribute can be set later.
+    """
+    post = fake_post(response(200))
+    tg = make_requests()
+    tg.max_send_time = max_send_time
+
+    assert tg.post('sendMessage', data={}) is False
+
+    assert post.calls == []
+    assert output_lines(capsys) == ['|WARNING| Telegram send failed after 0 attempts / 0 s: no attempts were made']
+
+
+@pytest.mark.parametrize('error', [KeyboardInterrupt(), SystemExit(1)], ids=['KeyboardInterrupt', 'SystemExit'])
+def test_interrupt_during_the_request_reaches_the_caller(make_requests, fake_post, clock, capsys, error):
+    """
+    A send spends nearly all of its time in requests.post: Ctrl+C there must stop the script, not start a retry.
+    """
+    post = fake_post(error)
+
+    with pytest.raises(type(error)):
+        make_requests().post('sendMessage', data={'chat_id': CHAT_ID, 'text': 'hello'})
+
+    assert len(post.calls) == 1
+    assert clock.sleeps == []
+    assert output_lines(capsys) == []
+
+
+def test_interrupt_while_the_answer_is_read_reaches_the_caller(make_requests, fake_post):
+    answer = UnreadableAnswer(502, KeyboardInterrupt())
+    post = fake_post(answer)
+
+    with pytest.raises(KeyboardInterrupt):
+        make_requests().post('sendMessage', data={})
+
+    assert len(post.calls) == 1
+    assert answer.closes == 1
+
+
+class ProxiedStdout(io.StringIO):
+    """
+    stdout as a rich Live or Progress display leaves it: a proxy that prints the lines above the display.
+    """
+    rich_proxied_file = object()
+
+
+def test_log_prints_through_the_stdout_of_a_rich_live_display(monkeypatch):
+    stdout = ProxiedStdout()
+    monkeypatch.setattr(sys, 'stdout', stdout)
+    monkeypatch.setattr(tr_module, '_LogConsole', failing_print(AssertionError('a second console was made')))
+
+    TelegramRequests._log('|WARNING| [bold]line[/bold] :x:')
+
+    assert stdout.getvalue() == '|WARNING| [bold]line[/bold] :x:\n'
+
+
 def test_log_line_with_carriage_returns_is_printed_under_a_rich_live_display():
     """
     A real rich Live display: its stdout proxy keeps of every line only what follows the last carriage return,

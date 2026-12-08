@@ -28,8 +28,8 @@ import requests
 from requests import exceptions as rexc
 from urllib3.util import connection as urllib3_connection
 
-from conftest import TOKEN, CHAT_ID
-from telegram import Telegram, Proxy
+from conftest import TOKEN, CHAT_ID, REAL_GET_PROXIES
+from telegram import Telegram, Proxy, ProxyFile
 from telegram.config import Config
 from telegram.Send import Document, MediaGroup, Message, TelegramRequests
 
@@ -736,6 +736,22 @@ def test_media_group_without_files_in_any_iterable_sends_the_message(capsys, mak
     assert capsys.readouterr().out == 'No files to send. nightly\n'
 
 
+@pytest.mark.parametrize('error', [
+    PermissionError(13, 'Permission denied'), OSError(28, 'No space left on device'), ValueError('embedded null byte'),
+], ids=lambda error: type(error).__name__)
+def test_media_group_sends_the_files_when_the_full_caption_cannot_be_written(tmp_path, monkeypatch, log_calls, error):
+    fake = FakeRequests(True)
+    monkeypatch.setattr(Message, 'make_doc', failing(error))
+
+    MediaGroup(fake).send(make_files(tmp_path, 2), caption='c' * (Config.MAX_CAPTCHA_LENGTH + 1))
+
+    assert [call.mode for call in fake.calls] == ['sendMediaGroup']
+    assert sorted(fake.calls[0].files) == ['file_00.txt', 'file_01.txt']
+    assert log_calls == [
+        ('|WARNING| Unable to write the full caption: {}: {}'.format(type(error).__name__, error), 'red')
+    ]
+
+
 def test_media_group_takes_files_from_a_generator(tmp_path):
     fake = FakeRequests(True)
     paths = make_files(tmp_path, CHUNK + 2)
@@ -1135,6 +1151,134 @@ def test_telegram_positional_arguments_reach_requests(tmp_path, monkeypatch):
     assert (telegram.requests.max_request_attempts, telegram.requests.interval) == (3, 0)
     assert telegram.requests.timeout == Config.REQUEST_TIMEOUT
     assert telegram.requests.max_send_time == Config.MAX_SEND_TIME
+
+
+# Telegram: the real proxy wiring (conftest replaces TelegramRequests._get_proxies everywhere else)
+
+PROXY_URL = 'http://proxy-user:Pr0xy-S3cret@10.0.0.1:3128'
+PROXIES = {'http': PROXY_URL, 'https': PROXY_URL}
+
+
+@pytest.fixture
+def real_proxy_wiring(tmp_path, monkeypatch):
+    """
+    Puts the real TelegramRequests._get_proxies back, with a proxy check that passes without a request and
+    the default proxy file inside tmp_path.
+
+    :return: The path of the default proxy file, which does not exist yet.
+    """
+    monkeypatch.setattr(TelegramRequests, '_get_proxies', REAL_GET_PROXIES)
+    monkeypatch.setattr(ProxyChecker, 'check', staticmethod(lambda proxies: True))
+    default_file = tmp_path / 'home' / '.telegram' / 'proxy.json'
+    default_file.parent.mkdir(parents=True)
+    monkeypatch.setattr(ProxyFile, '_default_proxy_file', str(default_file))
+    return default_file
+
+
+def write_proxy_file(path, password='Pr0xy-S3cret'):
+    config = {'login': 'proxy-user', 'password': password, 'ip': '10.0.0.1', 'port': '3128'}
+    path.write_text(json.dumps(config), encoding='utf-8')
+    return str(path)
+
+
+def test_telegram_sends_through_the_proxy_object(real_proxy_wiring, monkeypatch):
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    write_proxy_file(real_proxy_wiring, password='password-of-the-default-file')
+
+    tg = Telegram(TOKEN, CHAT_ID, proxy=Proxy('proxy-user', 'Pr0xy-S3cret', '10.0.0.1', '3128'), interval=0)
+    tg.send_message('hello')
+
+    assert tg.requests.proxies == PROXIES
+    assert [call.proxies for call in calls] == [PROXIES]
+
+
+def test_telegram_sends_through_the_proxy_of_the_given_file(real_proxy_wiring, tmp_path, monkeypatch):
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    write_proxy_file(real_proxy_wiring, password='password-of-the-default-file')
+
+    tg = Telegram(TOKEN, CHAT_ID, proxy_file=write_proxy_file(tmp_path / 'my_proxy.json'), interval=0)
+    tg.send_message('hello')
+
+    assert tg.requests.proxies == PROXIES
+    assert [call.proxies for call in calls] == [PROXIES]
+
+
+def test_telegram_sends_through_the_proxy_of_the_default_file(real_proxy_wiring, monkeypatch):
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    write_proxy_file(real_proxy_wiring)
+
+    tg = Telegram(TOKEN, CHAT_ID, interval=0)
+    tg.send_message('hello')
+
+    assert tg.requests.proxies == PROXIES
+    assert [call.proxies for call in calls] == [PROXIES]
+
+
+def test_telegram_sends_directly_without_a_proxy_object_or_file(real_proxy_wiring, monkeypatch):
+    calls = fake_http(monkeypatch, FakeResponse(200))
+
+    tg = Telegram(TOKEN, CHAT_ID, interval=0)
+    tg.send_message('hello')
+
+    assert tg.requests.proxies == {}
+    assert [call.proxies for call in calls] == [{}]
+
+
+# Telegram: parse_mode and media_type reach the request
+
+def test_telegram_passes_parse_mode_of_a_message(monkeypatch):
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    text = '<b>failed</b>: a_b.docx'
+
+    Telegram(TOKEN, CHAT_ID, interval=0).send_message(text, parse_mode='HTML')
+
+    assert [call.fields for call in calls] == [{'chat_id': CHAT_ID, 'text': text, 'parse_mode': 'HTML'}]
+
+
+def test_telegram_passes_parse_mode_of_a_document(tmp_path, monkeypatch):
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    caption = '<b>failed</b>: a_b.docx'
+
+    Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0).send_document(
+        make_files(tmp_path, 1)[0], caption=caption, parse_mode='HTML'
+    )
+
+    assert [call.fields for call in calls] == [{'chat_id': CHAT_ID, 'caption': caption, 'parse_mode': 'HTML'}]
+
+
+def test_telegram_passes_parse_mode_and_media_type_of_a_media_group(tmp_path, monkeypatch):
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    caption = '<b>failed</b>: a_b.docx'
+
+    Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0).send_media_group(
+        make_files(tmp_path, 2), caption=caption, media_type='photo', parse_mode='HTML'
+    )
+
+    assert len(calls) == 1
+    assert json.loads(calls[0].fields['media']) == [
+        {'type': 'photo', 'media': 'attach://file_00.txt'},
+        {'type': 'photo', 'media': 'attach://file_01.txt', 'caption': caption, 'parse_mode': 'HTML'},
+    ]
+
+
+def test_telegram_writes_the_document_of_a_long_message_to_tmp_dir(tmp_path, monkeypatch):
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    made = []
+    real_make_doc = Message.make_doc
+
+    def _make_doc(self, *args, **kwargs):
+        made.append(real_make_doc(self, *args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(Message, 'make_doc', _make_doc)
+    own_tmp = tmp_path / 'own_tmp'
+    own_tmp.mkdir()
+
+    Telegram(TOKEN, CHAT_ID, str(own_tmp), interval=0).send_message('m' * (Config.MAX_MESSAGE_LENGTH + 1))
+
+    assert made == [str(own_tmp / 'message.txt')]
+    assert [call.url.rsplit('/', 1)[1] for call in calls] == ['sendDocument']
+    assert os.listdir(str(own_tmp)) == []
 
 
 def test_telegram_forwards_timeout_and_max_send_time(tmp_path):
