@@ -58,7 +58,7 @@ class FakeClock:
     """
     Stands in for time.monotonic and time.sleep. sleep() only moves the clock forward and, like time.sleep,
     rejects NaN, negative values and pauses that do not fit into its 64-bit count of nanoseconds.
-    Every pause takes `late` seconds longer than asked, like on a computer that was suspended meanwhile.
+    Every pause takes `late` seconds longer than asked, like on a computer that was busy or suspended.
     """
 
     def __init__(self, now: float = 1000.0):
@@ -3119,7 +3119,9 @@ def proxy_env(monkeypatch):
     pytest.param('http://proxy-user:8443/Winter@10.0.0.1:3128', id='digits before the slash'),
     pytest.param('http://proxy-user:Qw@Winter2026/x1@10.0.0.1:3128', id='@ before the slash'),
     pytest.param('http://pro/xy-user:Pr0xy-S3cret@10.0.0.1:3128/', id='slash in the login'),
-    pytest.param('proxy-user:S3cr3t/pw@10.0.0.1:3128', id='no scheme'),
+    pytest.param('john.doe:Qw@Winter2026/x1@10.0.0.1:3128', id='no scheme'),
+    pytest.param('john.doe:Qw@Winter2026://x1@10.0.0.1:3128', id='no scheme and :// in the password'),
+    pytest.param('//proxy-user:S3cr3t/pw@10.0.0.1:3128', id='two slashes for a scheme'),
 ])
 def test_proxy_url_cut_inside_its_login_or_password_is_not_given_to_requests(
         make_requests, proxy_env, capsys, proxy_url, where
@@ -3149,6 +3151,8 @@ def test_proxy_url_cut_inside_its_login_or_password_is_not_given_to_requests(
     pytest.param('http://user%40corp.example:Pr0xy-S3cret@10.0.0.1:3128/#top', id='fragment'),
     pytest.param('http://10.0.0.1:3128/path?x=1', id='no login, a path and a query'),
     pytest.param('10.0.0.1:3128', id='no scheme and no login'),
+    pytest.param('//proxy-user:Pr0xy-S3cret@10.0.0.1:3128', id='two slashes for a scheme'),
+    pytest.param('http://proxy-user:Pr0xy@S3cret:1@10.0.0.1:3128', id='@ and : in the password'),
 ])
 def test_proxy_url_with_a_whole_login_and_password_is_given_to_requests(
         make_requests, fake_post, proxy_env, capsys, proxy_url, where
@@ -3177,6 +3181,8 @@ WHOLE_URL = 'http://proxy-user:Pr0xy-S3cret@10.0.0.1:3128'
     pytest.param({}, {'HTTPS_PROXY': CUT_URL, 'NO_PROXY': 'api.telegram.org'}, id='NO_PROXY has the API host'),
     pytest.param({'https': WHOLE_URL}, {'HTTPS_PROXY': CUT_URL}, id='own proxy instead of the environment'),
     pytest.param({'https': CUT_URL, 'https://api.telegram.org': WHOLE_URL}, {}, id='own proxy of the API host'),
+    pytest.param({'https': None}, {'HTTPS_PROXY': CUT_URL}, id='own proxy of the scheme is None'),
+    pytest.param({'no_proxy': 'api.telegram.org'}, {'HTTPS_PROXY': CUT_URL}, id='own no_proxy has the API host'),
 ])
 def test_cut_proxy_url_that_requests_does_not_take_for_the_request_is_ignored(
         make_requests, fake_post, proxy_env, own, environment
@@ -3197,6 +3203,12 @@ def test_cut_proxy_url_that_requests_does_not_take_for_the_request_is_ignored(
     pytest.param({'http': WHOLE_URL}, {'HTTPS_PROXY': CUT_URL}, id='environment for the scheme without an own proxy'),
     pytest.param({}, {'ALL_PROXY': CUT_URL}, id='ALL_PROXY'),
     pytest.param({}, {'HTTPS_PROXY': CUT_URL, 'NO_PROXY': 'example.org'}, id='NO_PROXY has another host'),
+    pytest.param({'http': None, 'https': None}, {'ALL_PROXY': CUT_URL}, id='own proxies are None, ALL_PROXY'),
+    pytest.param({'https': None, 'all': CUT_URL}, {}, id='own proxy of the scheme is None, own proxy of all'),
+    pytest.param(
+        {'https://api.telegram.org': None, 'https': CUT_URL}, {}, id='own proxy of the API host is None'
+    ),
+    pytest.param({None: WHOLE_URL}, {'HTTPS_PROXY': CUT_URL}, id='a key that is not a string'),
 ])
 def test_cut_proxy_url_that_requests_takes_for_the_request_is_found(
         make_requests, proxy_env, capsys, own, environment

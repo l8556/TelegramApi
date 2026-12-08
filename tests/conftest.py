@@ -1,4 +1,6 @@
 # -*- coding: utf-8 -*-
+import os
+
 import pytest
 from urllib3.util import connection as urllib3_connection
 
@@ -37,6 +39,17 @@ def loopback_only(monkeypatch):
         return real_create_connection(address, *args, **kwargs)
 
     monkeypatch.setattr(urllib3_connection, 'create_connection', _create_connection)
+
+
+@pytest.fixture(autouse=True)
+def no_outside_proxy(monkeypatch):
+    """
+    Removes the proxy variables of the machine, in any spelling. post() reads them before it calls
+    requests.post, so a test with a fake requests.post would depend on them as well.
+    """
+    for name in list(os.environ):
+        if name.lower().endswith('_proxy'):
+            monkeypatch.delenv(name)
 
 
 @pytest.fixture(autouse=True)

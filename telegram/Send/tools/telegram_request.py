@@ -118,6 +118,7 @@ class TelegramRequests:
     _BOT_PATH = re.compile(r'/bot[^/\s]+')
     _URL_PASSWORD = re.compile(r'(://[^/\s:]*):[^/\s]*@')
     _URL_CUT = re.compile(r'[/?#\\]')
+    _URL_START = re.compile(r'(?:[a-zA-Z][a-zA-Z0-9+.-]*:)?//')
     _DEFAULT_ATTEMPTS = 10
     _DEFAULT_INTERVAL = 5
     _DEFAULT_UNCONFIRMED_RETRIES = 1
@@ -188,7 +189,7 @@ class TelegramRequests:
 
         while attempt < max_attempts:
             remaining = deadline - time.monotonic()
-            # The pause before a retry may have taken longer than asked (a suspended computer)
+            # The pause before a retry may have taken longer than asked (a busy or suspended computer)
             if remaining <= 0 or (attempt and remaining < min_attempt_time):
                 break
 
@@ -451,15 +452,19 @@ class TelegramRequests:
         urllib3 cuts such a url at the character and takes what stands before it for the address of the proxy.
         The request cannot reach the proxy, and the start of the password would be printed in the error as
         a host or a port and looked up as a host name. A proxy url with an '@' in its path looks the same.
+        The address starts where it does for urllib3: after 'scheme://', or after '//' at the start of the url.
         """
         try:
             own_proxies = dict(self.proxies or {})
-            proxies = dict(get_environ_proxies(url, no_proxy=own_proxies.get('no_proxy')), **own_proxies)
+            proxies = {**get_environ_proxies(url, no_proxy=own_proxies.get('no_proxy')), **own_proxies}
+            # requests drops the proxies whose value is None before it selects one
+            proxies = {key: value for key, value in proxies.items() if value is not None}
             proxy_url = str(select_proxy(url, proxies) or '')
         except Exception:
             return False
 
-        address = proxy_url.partition('://')[2] or proxy_url
+        start = self._URL_START.match(proxy_url)
+        address = proxy_url[start.end():] if start else proxy_url
         cut = self._URL_CUT.search(address)
         return bool(cut) and '@' in address[cut.start():]
 
