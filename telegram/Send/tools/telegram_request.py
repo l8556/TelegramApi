@@ -483,8 +483,9 @@ class TelegramRequests:
             text = text.encode(encoding, 'backslashreplace').decode(encoding)
 
             if getattr(sys.stdout, 'rich_proxied_file', None) is not None:
-                # A rich Live/Progress display owns stdout: its proxy prints the line above the display
-                builtins.print(text)
+                # A rich Live/Progress display owns stdout: its proxy prints the line above the display.
+                # The proxy keeps of a line only what follows its last carriage return, so they are removed
+                builtins.print(text.replace('\r', ''))
             else:
                 _LogConsole(soft_wrap=True).print(Text(text, style=style or ''))
         except Exception:

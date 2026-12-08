@@ -35,6 +35,8 @@ from urllib.parse import parse_qsl, quote, urlsplit
 import pytest
 import requests
 import urllib3
+from rich.console import Console
+from rich.live import Live
 
 import telegram.Send.tools.telegram_request as tr_module
 from telegram.Send.tools import TelegramRequests
@@ -3310,3 +3312,19 @@ def test_bad_max_request_attempts_of_a_call_raises_value_error_before_any_reques
         make_requests().post('sendMessage', data={}, max_request_attempts='twice')
 
     assert post.calls == []
+
+
+def test_log_line_with_carriage_returns_is_printed_under_a_rich_live_display():
+    """
+    A real rich Live display: its stdout proxy keeps of every line only what follows the last carriage return,
+    and the error pages of nginx have CRLF line ends.
+    """
+    shown = io.StringIO()
+    console = Console(file=shown, force_terminal=True, width=200, color_system=None)
+
+    with Live('sending', console=console, auto_refresh=False):
+        assert getattr(sys.stdout, 'rich_proxied_file', None) is not None
+        TelegramRequests._log('HTTP 502: <html>\r\n<head><title>502 Bad Gateway</title></head>\r\n</html>\r')
+
+    for line in ('HTTP 502: <html>', '<head><title>502 Bad Gateway</title></head>', '</html>'):
+        assert line in shown.getvalue()
