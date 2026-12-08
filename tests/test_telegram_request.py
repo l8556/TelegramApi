@@ -2906,6 +2906,319 @@ def test_overflow_error_of_a_request_returns_false_after_one_attempt(make_reques
     ]
 
 
+# _hide_secrets: other forms of the token, proxy passwords by their place, a text that cannot be masked
+
+TOKEN_SECRET = TOKEN.split(':', 1)[1]
+PROXY_ERROR = (
+    "HTTPSConnectionPool(host='api.telegram.org', port=443): Max retries exceeded with url: /getMe "
+    "(Caused by ProxyError('Unable to connect to proxy', NewConnectionError('Failed to establish a new connection')))"
+)
+
+
+@pytest.mark.parametrize('text', [
+    pytest.param(f"/bot{quote(TOKEN, safe='').lower()}/sendMessage", id='lower case'),
+    pytest.param(f"%2fbot123456789%3a{TOKEN_SECRET}%2fsendMessage", id='quoted path with lower-case hex'),
+    pytest.param(f"%252Fbot{quote(quote(TOKEN, safe=''), safe='')}%252FsendMessage", id='quoted twice'),
+    pytest.param(f"token {TOKEN_SECRET.upper()} and {TOKEN_SECRET.lower()}", id='upper and lower case'),
+    pytest.param(f'{{"url": "https:\\/\\/api.telegram.org\\/bot123456789\\u003a{TOKEN_SECRET}"}}', id='JSON-escaped'),
+])
+def test_hide_secrets_masks_the_token_in_other_encodings(make_requests, text):
+    """
+    A filtering proxy may answer with a page that has the request url in its own encoding.
+    """
+    result = make_requests()._hide_secrets(text)
+
+    assert TOKEN_SECRET.lower() not in result.lower()
+    assert '***' in result
+
+
+def test_hide_secrets_keeps_a_short_part_of_the_token_unmasked_on_its_own(make_requests):
+    tg = make_requests(token='1:AB')
+
+    assert tg._hide_secrets('ABOUT /bot1:AB/getMe, token 1:AB') == 'ABOUT /bot***/getMe, token ***'
+
+
+@pytest.mark.parametrize('token', ['123456:AAF\ud800secret-part', '\udcff', '123:\udfffsecret-part'])
+def test_hide_secrets_does_not_raise_on_a_token_with_a_lone_surrogate(make_requests, token):
+    """
+    On Linux a TELEGRAM_TOKEN with a byte that is not UTF-8 is read as a lone surrogate.
+    """
+    text = f"Max retries exceeded with url: /bot{token}/sendMessage"
+
+    assert make_requests(token=token)._hide_secrets(text) == 'Max retries exceeded with url: /bot***/sendMessage'
+
+
+def test_post_with_a_lone_surrogate_in_the_token_does_not_raise(make_requests, fake_post, capsys):
+    post = fake_post(requests.exceptions.ConnectionError('Connection refused'))
+    tg = make_requests(token='123456:AAF\ud800secret-part', max_request_attempts=2)
+
+    assert tg.post('getMe', data={}) is False
+
+    assert len(post.calls) == 2
+    assert len(output_lines(capsys)) == 3
+
+
+def test_hide_secrets_returns_a_fixed_text_when_masking_fails(make_requests, monkeypatch):
+    tg = make_requests()
+    monkeypatch.setattr(tg, '_mask_secrets', failing_print(RuntimeError('boom')))
+
+    assert tg._hide_secrets(f"/bot{TOKEN}/sendMessage") == 'the text is hidden: its secrets could not be masked'
+
+
+@pytest.mark.parametrize('password', ['443', 'proxy', 'port', 'Max', 'a', 'telegram', 'api.telegram.org'])
+def test_proxy_password_that_is_a_word_of_the_text_does_not_mask_the_text(make_requests, password):
+    """
+    Replacing a short or host-like password everywhere would put stars into the fixed text of the error,
+    and the place of the stars would show what the password is.
+    """
+    tg = make_requests()
+    tg.proxies = {'https': f"http://proxy-user:{password}@10.0.0.1:3128"}
+
+    assert tg._hide_secrets(PROXY_ERROR) == PROXY_ERROR
+    assert tg._hide_secrets(f"Failed to parse: http://proxy-user:{password}@10.0.0.1:3128") == (
+        'Failed to parse: http://proxy-user:***@10.0.0.1:3128'
+    )
+
+
+@pytest.mark.parametrize('password', ['pa/ss', 'pa ss', 'p@ss:w0rd!', 'Pr0xy[S3cret', 'pass#1?x', '1'])
+def test_proxy_password_is_masked_by_its_place_in_the_proxy_url(make_requests, password):
+    proxy_url = f"http://proxy-user:{password}@10.0.0.1:3128"
+    tg = make_requests()
+    tg.proxies = {'http': proxy_url, 'https': proxy_url}
+
+    assert tg._hide_secrets(f"Failed to parse: {proxy_url}") == 'Failed to parse: http://proxy-user:***@10.0.0.1:3128'
+
+
+def test_long_proxy_password_is_masked_on_its_own(make_requests):
+    tg = make_requests()
+    tg.proxies = {'https': 'http://proxy-user:Pr0xy-S3cret@10.0.0.1:3128'}
+
+    assert tg._hide_secrets('407: bad password Pr0xy-S3cret (Pr0xy%2DS3cret)') == '407: bad password *** (Pr0xy%2DS3cret)'
+    assert tg._hide_secrets('user proxy-user is unknown') == 'user proxy-user is unknown'
+
+
+def test_password_in_a_url_that_is_not_the_proxy_of_the_instance_is_masked(make_requests):
+    """
+    requests also takes a proxy from HTTPS_PROXY, which TelegramRequests does not know.
+    """
+    tg = make_requests()
+
+    assert tg._hide_secrets('Cannot connect to proxy http://env-user:env-pass@10.1.1.1:8080/ (timed out)') == (
+        'Cannot connect to proxy http://env-user:***@10.1.1.1:8080/ (timed out)'
+    )
+    assert tg._hide_secrets('Failed to parse: http://user@example.com:env-pass@10.1.1.1:99999') == (
+        'Failed to parse: http://user@example.com:***@10.1.1.1:99999'
+    )
+
+
+@pytest.mark.parametrize('text', [
+    PROXY_ERROR,
+    'http://host:8080/path?mail=user@example.com',
+    'see https://example.org/docs/api#sendmessage and write to support@example.com: now',
+    'http://user@host:8080/ has a login and no password',
+])
+def test_text_without_a_password_in_a_url_is_kept(make_requests, text):
+    assert make_requests()._hide_secrets(text) == text
+
+
+def test_hide_secrets_masks_the_token_in_a_page_read_in_the_wrong_encoding(make_requests):
+    """
+    requests reads a text page without a charset as Latin-1: a page in UTF-16 then has a NUL after every
+    character, and a terminal shows the url in it as if it had none.
+    """
+    tg = make_requests()
+    page = f"Access denied: {tg._get_url('sendMessage')}".encode('utf-16').decode('latin-1')
+    assert TOKEN_SECRET not in page
+
+    hidden = tg._hide_secrets(page)
+
+    assert '\x00' not in hidden
+    assert TOKEN_SECRET not in hidden
+    assert hidden.endswith('/bot***/sendMessage')
+
+
+@pytest.mark.parametrize('where', ['instance', 'environment'])
+@pytest.mark.parametrize('password', ['Secret#2024', 'S3cr3t/pw', 'hunter?22', 'b4ck\\slash9', 'top secret/1'])
+def test_part_of_a_proxy_password_that_urllib3_prints_is_masked(
+        make_requests, real_network, monkeypatch, capsys, password, where
+):
+    """
+    Real requests and urllib3: an unescaped '/', '?', '#' or '\\' in the password cuts the proxy url there,
+    and the error names what stands before it: the login and the start of the password. post() gives no such
+    url to requests, so its check is switched off here: the masking is the second guard.
+    """
+    monkeypatch.setattr(TelegramRequests, '_proxy_url_is_cut', lambda self, url: False)
+    proxy_url = f"http://proxy-user:{password}@127.0.0.1:3128"
+    tg = make_requests()
+    tg.tg_host = 'http://127.0.0.1:9'
+
+    if where == 'instance':
+        tg.proxies = {'http': proxy_url}
+    else:
+        monkeypatch.setenv('HTTP_PROXY', proxy_url)
+        for name in ('NO_PROXY', 'no_proxy'):  # two variables where the names are case-sensitive
+            monkeypatch.delenv(name, raising=False)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    out = capsys.readouterr().out
+    assert re.split(r'[/?#\\]', password)[0] not in out
+    assert 'proxy-user:***' in out
+
+
+def test_password_of_a_proxy_from_the_environment_is_masked_on_its_own(make_requests, monkeypatch):
+    """
+    requests takes the proxy of HTTPS_PROXY when the instance has none, so its password is a secret too.
+    """
+    monkeypatch.delenv('https_proxy', raising=False)  # it wins where the names are case-sensitive
+    monkeypatch.setenv('HTTPS_PROXY', 'http://env-user:Env-S3cret-Pass@10.1.1.1:8080')
+
+    assert make_requests()._hide_secrets('407: bad password Env-S3cret-Pass') == '407: bad password ***'
+
+
+def test_proxies_of_the_environment_that_cannot_be_read_do_not_hide_the_text(make_requests, monkeypatch):
+    monkeypatch.setattr(tr_module, 'getproxies', failing_print(OSError('the registry cannot be read')))
+
+    assert make_requests()._hide_secrets(f"plain text /bot{TOKEN}/") == 'plain text /bot***/'
+
+
+# A proxy url with an unescaped character in its login or password is not given to requests
+
+CUT_PROXY_URL = (
+    "|WARNING| Unable to send 'sendMessage': the proxy url is not valid. A '/', '?', '#' or '\\' in its "
+    "login or password must be percent-encoded (%2F, %3F, %23, %5C)"
+)
+PROXY_VARIABLES = ('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY')
+
+
+@pytest.fixture
+def proxy_env(monkeypatch):
+    """
+    Sets the proxy variables of the environment to the given values and removes the other ones, in both
+    spellings: the lower-case names win where the names are case-sensitive.
+    """
+    def _set(**values):
+        for name in PROXY_VARIABLES:
+            monkeypatch.delenv(name, raising=False)
+            monkeypatch.delenv(name.lower(), raising=False)
+        for name, value in values.items():
+            monkeypatch.setenv(name, value)
+
+    _set()
+    return _set
+
+
+@pytest.mark.parametrize('where', ['instance', 'environment'])
+@pytest.mark.parametrize('proxy_url', [
+    pytest.param('http://proxy-user:Secret#2024@10.0.0.1:3128', id='#'),
+    pytest.param('http://proxy-user:hunter?22@10.0.0.1:3128', id='?'),
+    pytest.param('http://proxy-user:b4ck\\slash9@10.0.0.1:3128', id='backslash'),
+    pytest.param('http://user@corp.example:S3cr3t/pw@10.0.0.1:3128', id='login with @'),
+    pytest.param('http://proxy-user:8443/Winter@10.0.0.1:3128', id='digits before the slash'),
+    pytest.param('http://proxy-user:Qw@Winter2026/x1@10.0.0.1:3128', id='@ before the slash'),
+    pytest.param('http://pro/xy-user:Pr0xy-S3cret@10.0.0.1:3128/', id='slash in the login'),
+    pytest.param('proxy-user:S3cr3t/pw@10.0.0.1:3128', id='no scheme'),
+])
+def test_proxy_url_cut_inside_its_login_or_password_is_not_given_to_requests(
+        make_requests, proxy_env, capsys, proxy_url, where
+):
+    """
+    urllib3 would take the text before the character for the address of the proxy: the start of the password
+    would be printed as a host or a port and looked up as a host name. requests.post is not called (the fake
+    of the clock fixture fails the test), and one line says what is wrong with the url.
+    """
+    tg = make_requests(max_request_attempts=3)
+
+    if where == 'instance':
+        tg.proxies = {'https': proxy_url}
+    else:
+        proxy_env(HTTPS_PROXY=proxy_url)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert output_lines(capsys) == [CUT_PROXY_URL]
+
+
+@pytest.mark.parametrize('where', ['instance', 'environment'])
+@pytest.mark.parametrize('proxy_url', [
+    pytest.param('http://proxy-user:Pr0xy-S3cret@10.0.0.1:3128', id='plain'),
+    pytest.param('http://proxy-user:Pr0xy-S3cret@10.0.0.1:3128/', id='slash at the end'),
+    pytest.param('http://proxy-user:Pr0xy%2FS3%23cr%3Fet%5C1@10.0.0.1:3128/', id='percent-encoded'),
+    pytest.param('http://user%40corp.example:Pr0xy-S3cret@10.0.0.1:3128/#top', id='fragment'),
+    pytest.param('http://10.0.0.1:3128/path?x=1', id='no login, a path and a query'),
+    pytest.param('10.0.0.1:3128', id='no scheme and no login'),
+])
+def test_proxy_url_with_a_whole_login_and_password_is_given_to_requests(
+        make_requests, fake_post, proxy_env, capsys, proxy_url, where
+):
+    post = fake_post(response(200))
+    tg = make_requests()
+
+    if where == 'instance':
+        tg.proxies = {'https': proxy_url}
+    else:
+        proxy_env(HTTPS_PROXY=proxy_url)
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 1
+    assert CUT_PROXY_URL not in output_lines(capsys)
+
+
+CUT_URL = 'http://proxy-user:S3cr3t/pw@10.0.0.1:3128'
+WHOLE_URL = 'http://proxy-user:Pr0xy-S3cret@10.0.0.1:3128'
+
+
+@pytest.mark.parametrize('own, environment', [
+    pytest.param({'http': CUT_URL}, {}, id='own proxy of another scheme'),
+    pytest.param({}, {'HTTP_PROXY': CUT_URL}, id='proxy of another scheme in the environment'),
+    pytest.param({}, {'HTTPS_PROXY': CUT_URL, 'NO_PROXY': 'api.telegram.org'}, id='NO_PROXY has the API host'),
+    pytest.param({'https': WHOLE_URL}, {'HTTPS_PROXY': CUT_URL}, id='own proxy instead of the environment'),
+    pytest.param({'https': CUT_URL, 'https://api.telegram.org': WHOLE_URL}, {}, id='own proxy of the API host'),
+])
+def test_cut_proxy_url_that_requests_does_not_take_for_the_request_is_ignored(
+        make_requests, fake_post, proxy_env, own, environment
+):
+    post = fake_post(response(200))
+    proxy_env(**environment)
+    tg = make_requests()
+    tg.proxies = own
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert len(post.calls) == 1
+
+
+@pytest.mark.parametrize('own, environment', [
+    pytest.param({'https': CUT_URL, 'http': WHOLE_URL}, {}, id='own proxy of the scheme'),
+    pytest.param({'https://api.telegram.org': CUT_URL, 'https': WHOLE_URL}, {}, id='own proxy of the API host'),
+    pytest.param({'all': CUT_URL}, {'HTTP_PROXY': WHOLE_URL}, id='own proxy of all schemes'),
+    pytest.param({'http': WHOLE_URL}, {'HTTPS_PROXY': CUT_URL}, id='environment for the scheme without an own proxy'),
+    pytest.param({}, {'ALL_PROXY': CUT_URL}, id='ALL_PROXY'),
+    pytest.param({}, {'HTTPS_PROXY': CUT_URL, 'NO_PROXY': 'example.org'}, id='NO_PROXY has another host'),
+])
+def test_cut_proxy_url_that_requests_takes_for_the_request_is_found(
+        make_requests, proxy_env, capsys, own, environment
+):
+    proxy_env(**environment)
+    tg = make_requests()
+    tg.proxies = own
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert output_lines(capsys) == [CUT_PROXY_URL]
+
+
+def test_proxies_of_the_environment_that_cannot_be_read_do_not_stop_the_send(
+        make_requests, fake_post, proxy_env, monkeypatch
+):
+    post = fake_post(response(200))
+    monkeypatch.setattr(tr_module, 'get_environ_proxies', failing_print(OSError('the registry cannot be read')))
+    tg = make_requests()
+    tg.proxies = {'https': CUT_URL}
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert len(post.calls) == 1
+
+
 # The settings are checked when TelegramRequests is created
 
 @pytest.mark.parametrize('kwargs, attribute, expected', [

@@ -9,10 +9,12 @@ from functools import wraps
 from http.client import HTTPException
 from os.path import basename
 from typing import Optional, Tuple, Union
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote
+from urllib.request import getproxies
 
 import requests
 from requests.exceptions import RequestException
+from requests.utils import get_environ_proxies, select_proxy
 from rich.console import Console
 from rich.text import Text
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
@@ -35,6 +37,9 @@ MIN_ATTEMPT_TIME = 10
 # A longer one is cut to it: socket.settimeout would raise OverflowError, for the read timeout after
 # the request was sent.
 MAX_SOCKET_TIMEOUT = (2 ** 31 - 1) // 1000
+# The part of the token after the colon and a proxy password are masked wherever they stand only if they have
+# at least this many characters: masking a short word would replace parts of ordinary text and show the word.
+MIN_SECRET_LENGTH = 8
 
 
 class _Body(io.BytesIO):
@@ -111,6 +116,8 @@ class TelegramRequests:
     """
     _API_HOST = Config.API_HOST
     _BOT_PATH = re.compile(r'/bot[^/\s]+')
+    _URL_PASSWORD = re.compile(r'(://[^/\s:]*):[^/\s]*@')
+    _URL_CUT = re.compile(r'[/?#\\]')
     _DEFAULT_ATTEMPTS = 10
     _DEFAULT_INTERVAL = 5
     _DEFAULT_UNCONFIRMED_RETRIES = 1
@@ -170,6 +177,13 @@ class TelegramRequests:
             size = len(body.getvalue())
         except Exception as e:
             self._log(f"|WARNING| Unable to prepare {target}: {self._error_text(e)}")
+            return False
+
+        if self._proxy_url_is_cut(self._get_url(mode)):
+            self._log(
+                f"|WARNING| Unable to send {target}: the proxy url is not valid. A '/', '?', '#' or '\\' in its "
+                f"login or password must be percent-encoded (%2F, %3F, %23, %5C)"
+            )
             return False
 
         while attempt < max_attempts:
@@ -361,24 +375,93 @@ class TelegramRequests:
     def _hide_secrets(self, text: str) -> str:
         """
         Masks the bot token and proxy passwords: the texts of requests errors contain the request url.
+        Never raises: a text whose secrets cannot be masked is replaced as a whole.
         """
+        try:
+            return self._BOT_PATH.sub('/bot***', self._mask_secrets(str(text)))
+        except Exception:
+            return 'the text is hidden: its secrets could not be masked'
+
+    def _mask_secrets(self, text: str) -> str:
+        """
+        Masks the token in the forms it can take in a text and the proxy passwords.
+
+        The token is masked as it is and percent-encoded. Its part after the colon has only letters, digits,
+        '_' and '-', so it looks the same in any encoding of the url and is masked on its own, ignoring case.
+
+        A proxy password is masked by its place, 'login:password@', in the proxy urls of the instance and
+        of the environment (requests uses those too) and in any other url. urllib3 cuts a url at a '/', '?',
+        '#' or '\\' that the password has unescaped and prints the part before it, so 'login:' with that part
+        of the password is masked as well (post() does not give such a proxy url to requests at all, see
+        _proxy_url_is_cut). On its own a password is masked only if it is long and is not a part of the API host:
+        masking a short word that the text has anyway would show what the password is.
+
+        NUL characters are removed first: a page in UTF-16 that requests reads as Latin-1 has one after every
+        character, and no secret would be found in it.
+        """
+        text = text.replace('\x00', '')
         secrets = []
+        token = str(self.auth.token) if self.auth.token else ''
+        token_secret = token.partition(':')[2]
 
-        if self.auth.token:
-            secrets.extend([str(self.auth.token), quote(str(self.auth.token), safe='')])
+        if token:
+            secrets.extend([token, quote(token, safe='', errors='surrogatepass')])
 
-        for proxy_url in (self.proxies or {}).values():
-            try:
-                password = urlsplit(proxy_url).password
-            except ValueError:
-                password = None
+        for proxy_url in self._get_proxy_urls():
+            credentials = (proxy_url.partition('://')[2] or proxy_url).rpartition('@')[0]
+            login, _, password = credentials.partition(':')
+
             if password:
-                secrets.extend([password, quote(password, safe='')])
+                text = text.replace(f"{credentials}@", f"{login}:***@")
+                cut_password = self._URL_CUT.split(password)[0]
+
+                if cut_password and cut_password != password:
+                    text = text.replace(f"{login}:{cut_password}", f"{login}:***")
+
+                if len(password) >= MIN_SECRET_LENGTH and password.lower() not in str(self.tg_host).lower():
+                    secrets.extend([password, quote(password, safe='', errors='surrogatepass')])
 
         for secret in sorted(set(secrets), key=len, reverse=True):
             text = text.replace(secret, '***')
 
-        return self._BOT_PATH.sub('/bot***', text)
+        if len(token_secret) >= MIN_SECRET_LENGTH:
+            text = re.sub(re.escape(token_secret), '***', text, flags=re.IGNORECASE)
+
+        return self._URL_PASSWORD.sub(r'\1:***@', text)
+
+    def _get_proxy_urls(self) -> list:
+        """
+        Returns the proxy urls whose passwords may be in an error text: the ones of the instance and the ones of
+        the environment, which requests uses for the schemes that the instance has no proxy for.
+        """
+        urls = list((self.proxies or {}).values())
+
+        try:
+            urls.extend(getproxies().values())
+        except Exception:
+            pass
+
+        return [str(url) for url in urls]
+
+    def _proxy_url_is_cut(self, url: str) -> bool:
+        """
+        Tells whether the proxy that requests would take for the url, of the instance or of the environment,
+        has an unescaped '/', '?', '#' or '\\' in its login or password: an '@' follows the character.
+
+        urllib3 cuts such a url at the character and takes what stands before it for the address of the proxy.
+        The request cannot reach the proxy, and the start of the password would be printed in the error as
+        a host or a port and looked up as a host name. A proxy url with an '@' in its path looks the same.
+        """
+        try:
+            own_proxies = dict(self.proxies or {})
+            proxies = dict(get_environ_proxies(url, no_proxy=own_proxies.get('no_proxy')), **own_proxies)
+            proxy_url = str(select_proxy(url, proxies) or '')
+        except Exception:
+            return False
+
+        address = proxy_url.partition('://')[2] or proxy_url
+        cut = self._URL_CUT.search(address)
+        return bool(cut) and '@' in address[cut.start():]
 
     @staticmethod
     def _shorten(text: str) -> str:
