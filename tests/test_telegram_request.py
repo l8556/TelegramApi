@@ -6,16 +6,19 @@ parsing of responses and the output: hidden secrets, literal text, a print or a 
 requests.post, time.sleep and time.monotonic are mocked: nothing goes to the network and no test waits.
 The few tests that need real sockets talk only to local servers on 127.0.0.1.
 
-The transport: without files post() passes the data dict to requests.post as is. With files it builds the
-multipart body itself, once, puts it in a BytesIO and passes that as data with a multipart Content-Type header,
-so requests sends it in blocks with a Content-Length. Redirects are never followed (allow_redirects=False).
-The fake requests.post below checks this on every call.
+The transport: post() builds the body itself, once: urlencoded, or multipart when there are files. It puts
+the body in a BytesIO and passes that as data with its Content-Type header, so requests sends it in blocks with
+a Content-Length, and the body tells after a failed attempt whether all of it was written to the socket. A request
+without fields and files has no body. Redirects are never followed (allow_redirects=False) and the answer is
+taken with stream=True: its status is seen before its body is read. The fake requests.post below checks this
+on every call.
 
 The output: every line goes through TelegramRequests._log, which prints rich.text.Text (no markup, no emoji codes)
 through a new _LogConsole per line, without wrapping, and falls back to an ASCII builtins.print if that fails.
 """
 import collections
 import contextlib
+import errno
 import http.client
 import http.server
 import io
@@ -24,9 +27,10 @@ import os
 import re
 import socket
 import ssl
+import struct
 import sys
 import threading
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
 
 import pytest
 import requests
@@ -41,6 +45,9 @@ from conftest import CHAT_ID, TOKEN
 REAL_POST = requests.api.post
 CUT = tr_module.MAX_ERROR_LENGTH
 MULTIPART = re.compile(r"multipart/form-data; boundary=([0-9A-Za-z'()+_,./:=?-]{1,70})$")
+URLENCODED = 'application/x-www-form-urlencoded'
+# requests raises these while it connects: nothing of the request body is sent
+CONNECT_ERRORS = (requests.exceptions.ConnectTimeout, requests.exceptions.ProxyError, requests.exceptions.SSLError)
 
 Part = collections.namedtuple('Part', 'name filename content_type content')
 
@@ -48,11 +55,13 @@ Part = collections.namedtuple('Part', 'name filename content_type content')
 class FakeClock:
     """
     Stands in for time.monotonic and time.sleep. sleep() only moves the clock forward and, like time.sleep,
-    rejects NaN and negative values.
+    rejects NaN, negative values and pauses that do not fit into its 64-bit count of nanoseconds.
+    Every pause takes `late` seconds longer than asked, like on a computer that was suspended meanwhile.
     """
 
     def __init__(self, now: float = 1000.0):
         self.now = now
+        self.late = 0
         self.sleeps = []
 
     def monotonic(self) -> float:
@@ -63,17 +72,39 @@ class FakeClock:
             raise ValueError('Invalid value NaN (not a number)')
         if seconds < 0:
             raise ValueError('sleep length must be non-negative')
+        if seconds * 10 ** 9 >= 2 ** 63:
+            raise OverflowError('timestamp too large to convert to C PyTime_t')
         self.sleeps.append(seconds)
-        self.now += seconds
+        self.now += seconds + self.late
+
+
+class Cut:
+    """
+    An outcome of the fake requests.post: the error is raised when `uploaded` bytes of the body were read
+    and the write of the last block of them failed. With all the bytes of the body it is a failed write
+    of the last block: the request was not sent in full.
+    """
+
+    def __init__(self, error: BaseException, uploaded: int = 0):
+        self.error = error
+        self.uploaded = uploaded
+
+
+def not_sent(error: BaseException) -> Cut:
+    """
+    The error is raised before the request is sent, e.g. a refused connection.
+    """
+    return Cut(error, 0)
 
 
 class Sent:
     """
     What one call of the fake requests.post got, taken at the moment of the call.
 
-    A stream body is read to its end here, like a real send does, so the next attempt gets a complete body only
-    if post() rewinds it. Content-Length is what requests itself would send for the body: it is computed from
-    the current position of the stream without reading it.
+    The body is read here like requests reads one that reaches the server: to its end, and then once more
+    for the block after the last one. So the next attempt gets a complete body only if post() rewinds it.
+    Content-Length is what requests itself would send for the body: it is computed from the current position
+    of the stream without reading it.
     """
 
     def __init__(self, url, kwargs):
@@ -91,23 +122,35 @@ class Sent:
             self.content_length = prepared.headers.get('Content-Length')
             self.transfer_encoding = prepared.headers.get('Transfer-Encoding')
             self.body = self.data.read()
+            assert self.data.read() == b''
+
+    @property
+    def fields(self) -> dict:
+        """
+        The form fields of an urlencoded body.
+        """
+        assert self.headers['Content-Type'] == URLENCODED, self.headers
+        return dict(parse_qsl(self.body.decode('ascii'), keep_blank_values=True, strict_parsing=True))
 
 
 def check_transport(sent: Sent) -> None:
     """
-    The contract of post() with requests.post: no files=, no redirects, a BytesIO multipart body rewound to its
-    start and sent with Content-Length when there are files, the data dict and no headers otherwise.
+    The contract of post() with requests.post: no files=, no redirects, stream=True, and the body in a BytesIO
+    rewound to its start and sent with Content-Length: multipart when there are files, urlencoded otherwise.
+    A request without fields and files has no body and no headers.
     """
     assert 'files' not in sent.kwargs, 'files= is passed to requests.post: the upload is one sendall again'
     assert sent.kwargs.get('allow_redirects') is False, 'requests.post may follow a redirect of the Bot API url'
+    assert sent.kwargs.get('stream') is True, 'requests.post reads the body of the answer before post() sees the status'
 
-    if not sent.is_stream:
+    if sent.data is None:
         assert sent.headers is None
         return
 
-    assert isinstance(sent.data, io.BytesIO)
+    assert isinstance(sent.data, tr_module._Body)
     assert sent.position == 0, 'the body is not rewound before the attempt'
-    assert MULTIPART.match(sent.headers['Content-Type']), sent.headers
+    content_type = sent.headers['Content-Type']
+    assert content_type == URLENCODED or MULTIPART.match(content_type), sent.headers
     assert sent.content_length == str(len(sent.body))
     assert sent.transfer_encoding is None
 
@@ -115,8 +158,11 @@ def check_transport(sent: Sent) -> None:
 class FakePost:
     """
     Stands in for requests.post. Call N gets outcome N, the last outcome repeats. An outcome is a response,
-    an exception to raise, or a function(url, kwargs) that returns one of them. Every call moves the clock
+    an exception to raise, a Cut, or a function(url, kwargs) that returns one of them. Every call moves the clock
     forward by `duration` seconds and is checked against the transport contract.
+
+    An exception is raised with the whole body sent, like a lost answer. The errors of a connect (CONNECT_ERRORS)
+    are raised with nothing sent, and a Cut says how much was sent.
     """
 
     def __init__(self, clock: FakeClock, outcomes: tuple, duration: float = 0):
@@ -136,6 +182,14 @@ class FakePost:
 
         if callable(outcome) and not isinstance(outcome, BaseException):
             outcome = outcome(url, kwargs)
+
+        uploaded = 0 if isinstance(outcome, CONNECT_ERRORS) else None
+        if isinstance(outcome, Cut):
+            outcome, uploaded = outcome.error, outcome.uploaded
+
+        if uploaded is not None and sent.is_stream:
+            sent.data.seek(0)
+            sent.data.read(uploaded)
 
         if isinstance(outcome, BaseException):
             raise outcome
@@ -259,6 +313,7 @@ def response(
     result.headers['Content-Type'] = content_type or 'text/html'
     result.headers.update(headers or {})
     result._content = text.encode('utf-8')
+    result._content_consumed = True
     result.encoding = 'utf-8'
     return result
 
@@ -484,11 +539,12 @@ def test_default_timeout_is_passed_to_requests_post(make_requests, fake_post):
     url, kwargs = post.calls[0]
     assert url == f"https://api.telegram.org/bot{TOKEN}/sendMessage"
     assert kwargs['timeout'] == Config.REQUEST_TIMEOUT
-    assert kwargs['data'] == data
-    assert kwargs['headers'] is None
+    assert post.sent[0].fields == data
+    assert kwargs['headers'] == {'Content-Type': URLENCODED}
     assert kwargs['proxies'] == {}
     assert kwargs['allow_redirects'] is False
-    assert sorted(kwargs) == ['allow_redirects', 'data', 'headers', 'proxies', 'timeout']
+    assert kwargs['stream'] is True
+    assert sorted(kwargs) == ['allow_redirects', 'data', 'headers', 'proxies', 'stream', 'timeout']
 
 
 @pytest.mark.parametrize('timeout', [(5, 7), (2.5, 60), 12, (None, 20), (3, None)])
@@ -502,17 +558,48 @@ def test_explicit_timeout_is_passed_to_requests_post(make_requests, fake_post, t
 # 2. The request body: ReadTimeout, then 200, and the body is complete on every attempt
 
 @pytest.mark.parametrize('files', [None, {}], ids=['none', 'empty'])
-def test_without_files_data_dict_is_sent_without_headers(make_requests, fake_post, files):
+def test_without_files_fields_are_sent_urlencoded(make_requests, fake_post, files):
     post = fake_post(requests.exceptions.ConnectionError('Connection reset'), response(200))
-    data = {'chat_id': CHAT_ID, 'text': 'hello'}
+    data = {'chat_id': CHAT_ID, 'text': 'Отчёт: a_b.docx & c=d\n100% +1', 'parse_mode': 'Markdown', 'empty': ''}
 
     assert make_requests().post('sendMessage', data=data, files=files) is True
 
     assert len(post.calls) == 2
-    for _, kwargs in post.calls:
-        assert kwargs['data'] is data
-        assert kwargs['headers'] is None
-        assert 'files' not in kwargs
+    assert post.sent[0].body == post.sent[1].body
+    for sent in post.sent:
+        assert sent.headers == {'Content-Type': URLENCODED}
+        assert sent.fields == data
+        assert 'files' not in sent.kwargs
+
+
+@pytest.mark.parametrize('data', [None, {}], ids=['none', 'empty'])
+def test_request_without_fields_and_files_has_no_body(make_requests, fake_post, data):
+    post = fake_post(response(200))
+
+    assert make_requests().post('getMe', data=data) is True
+
+    assert post.sent[0].data is None
+    assert post.sent[0].headers is None
+
+
+def test_field_values_reach_local_server_urlencoded(make_requests, real_network, local_server):
+    """
+    Real requests and urllib3: the urlencoded BytesIO body goes out with Content-Length and its Content-Type.
+    """
+    server = local_server((200, '{"ok": true, "result": {}}'))
+    data = {'chat_id': CHAT_ID, 'text': 'Отчёт: a_b.docx & c=d\n100% +1 ✅', 'parse_mode': 'Markdown'}
+    tg = make_requests(timeout=(5, 5))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=data) is True
+
+    assert len(server.received) == 1
+    received = server.received[0]
+    assert received.path == f"/bot{TOKEN}/sendMessage"
+    assert received.content_type == URLENCODED
+    assert received.transfer_encoding is None
+    assert received.content_length == str(len(received.body))
+    assert dict(parse_qsl(received.body.decode('ascii'), keep_blank_values=True)) == data
 
 
 @pytest.mark.parametrize('pack, content_type', [
@@ -779,7 +866,7 @@ def test_file_name_that_cannot_be_encoded_returns_false_without_request(make_req
 # 3. ConnectionError on every attempt
 
 def test_connection_error_on_every_attempt_returns_false(make_requests, fake_post, clock, capsys):
-    post = fake_post(requests.exceptions.ConnectionError('Connection refused'))
+    post = fake_post(not_sent(requests.exceptions.ConnectionError('Connection refused')))
 
     result = make_requests(max_request_attempts=4, interval=2).post('sendMessage', data={'text': 'hi'})
 
@@ -855,9 +942,24 @@ def test_429_retry_after_within_deadline_is_waited(make_requests, fake_post, clo
         response(200)
     )
 
-    assert make_requests(max_send_time=60).post('sendMediaGroup', data={}) is True
+    assert make_requests(max_send_time=62).post('sendMediaGroup', data={}) is True
     assert len(post.calls) == 2
     assert clock.sleeps == [52]
+    assert post.calls[1][1]['timeout'] == (10, 10)  # the least time a retry is started with
+
+
+def test_429_retry_after_that_leaves_no_time_for_the_answer_is_not_waited(make_requests, fake_post, clock):
+    """
+    After the pause 8 s would be left: the request would be sent with a read timeout too short to get the answer.
+    """
+    post = fake_post(
+        error_response(429, 'Too Many Requests: retry after 50', parameters={'retry_after': 50}),
+        response(200)
+    )
+
+    assert make_requests(max_send_time=60).post('sendMediaGroup', data={}) is False
+    assert len(post.calls) == 1
+    assert clock.sleeps == []
 
 
 def test_429_on_every_attempt_returns_false(make_requests, fake_post, clock):
@@ -2066,3 +2168,739 @@ def test_rewind_skips_closed_file(tmp_path):
     file.close()
 
     TelegramRequests._rewind({'document': file})
+
+
+# Requests whose answer was lost: sent in full, no answer
+
+MESSAGE = {'chat_id': CHAT_ID, 'text': 'report is ready'}
+SENT_IN_FULL = '. The request was sent in full: the message may have been delivered'
+
+LOST_ANSWERS = [
+    pytest.param(lambda: requests.exceptions.ReadTimeout('Read timed out. (read timeout=180)'), id='ReadTimeout'),
+    pytest.param(
+        lambda: requests.exceptions.ConnectionError(
+            'Connection aborted.', http.client.RemoteDisconnected('Remote end closed connection without response')
+        ),
+        id='RemoteDisconnected'
+    ),
+    pytest.param(
+        lambda: requests.exceptions.ChunkedEncodingError('Connection broken: IncompleteRead'),
+        id='ChunkedEncodingError'
+    ),
+    pytest.param(lambda: ConnectionResetError(104, 'Connection reset by peer'), id='ConnectionResetError'),
+    pytest.param(lambda: http.client.BadStatusLine('garbage'), id='BadStatusLine'),
+    pytest.param(lambda: urllib3.exceptions.ProtocolError('Connection aborted.'), id='ProtocolError'),
+]
+
+NOT_SENT_ERRORS = [
+    pytest.param(
+        lambda: requests.exceptions.ConnectTimeout('Connection to api.telegram.org timed out'), id='ConnectTimeout'
+    ),
+    pytest.param(lambda: requests.exceptions.ProxyError('Unable to connect to proxy'), id='ProxyError'),
+    pytest.param(lambda: requests.exceptions.SSLError('certificate verify failed'), id='SSLError'),
+    pytest.param(lambda: not_sent(requests.exceptions.ConnectionError('Connection refused')), id='refused'),
+    pytest.param(lambda: not_sent(OSError(101, 'Network is unreachable')), id='OSError'),
+]
+
+
+@pytest.mark.parametrize('make_error', LOST_ANSWERS)
+@pytest.mark.parametrize('with_files', [False, True], ids=['fields', 'files'])
+def test_lost_answer_is_followed_by_one_more_attempt(make_requests, fake_post, clock, capsys, make_error, with_files):
+    """
+    Telegram may have accepted a request that was sent in full, and the Bot API cannot tell a repeat from
+    a new message: every repeat can post one more copy.
+    """
+    post = fake_post(make_error())
+    files = {'document': ('report.csv', io.BytesIO(b'a;b\n' * 10000))} if with_files else None
+
+    assert make_requests(interval=3).post('sendDocument', data=MESSAGE, files=files) is False
+
+    assert len(post.calls) == 2
+    assert post.sent[0].body == post.sent[1].body
+    assert clock.sleeps == [3]
+    lines = output_lines(capsys)
+    assert len(lines) == 3, lines
+    for number, line in enumerate(lines[:2], start=1):
+        assert line.startswith(f"|WARNING| Attempt {number}/10 to send 'sendDocument'"), line
+        assert line.endswith(SENT_IN_FULL), line
+    assert lines[2].startswith('|WARNING| Telegram send was not confirmed after 2 attempts / '), lines
+    assert lines[2].endswith(
+        '. Attempts that sent the request in full and got no answer: 2, the message may have been delivered'
+    ), lines
+
+
+def test_lost_answer_then_answer_returns_true(make_requests, fake_post, capsys):
+    post = fake_post(requests.exceptions.ReadTimeout('Read timed out.'), response(200))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 2
+    lines = output_lines(capsys)
+    assert len(lines) == 1 and lines[0].endswith(SENT_IN_FULL), lines
+
+
+@pytest.mark.parametrize('retries, calls', [(0, 1), (1, 2), (3, 4), (5, 6), (100, 6)])
+def test_unconfirmed_retries_limits_the_repeats_of_a_lost_answer(make_requests, fake_post, retries, calls):
+    post = fake_post(requests.exceptions.ReadTimeout('Read timed out.'))
+    tg = make_requests(max_request_attempts=6, unconfirmed_retries=retries)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert len(post.calls) == calls
+
+
+def test_one_repeat_of_a_lost_answer_is_the_default(make_requests):
+    assert make_requests().unconfirmed_retries == 1
+
+
+@pytest.mark.parametrize('make_error', NOT_SENT_ERRORS)
+def test_error_before_the_request_is_sent_is_retried_on_every_attempt(make_requests, fake_post, capsys, make_error):
+    post = fake_post(make_error())
+
+    assert make_requests(max_request_attempts=5, unconfirmed_retries=0).post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 5
+    lines = output_lines(capsys)
+    assert len(lines) == 6, lines
+    assert lines[5].startswith('|WARNING| Telegram send failed after 5 attempts / '), lines
+    assert 'may have been delivered' not in ''.join(lines)
+
+
+def test_upload_that_breaks_off_is_retried_on_every_attempt(make_requests, fake_post, capsys):
+    """
+    The connection broke in the middle of the upload: Telegram does not have the whole request, a repeat is safe.
+    """
+    error = requests.exceptions.ConnectionError('Connection aborted.', ConnectionResetError(104, 'Connection reset'))
+    post = fake_post(Cut(error, uploaded=16384))
+    files = {'document': ('report.zip', io.BytesIO(b'z' * 100000))}
+    tg = make_requests(max_request_attempts=4, unconfirmed_retries=0)
+
+    assert tg.post('sendDocument', data=MESSAGE, files=files) is False
+
+    assert len(post.calls) == 4
+    out = ''.join(output_lines(capsys))
+    assert 'Telegram send failed after 4 attempts' in out
+    assert 'may have been delivered' not in out
+    assert 'The upload stopped' not in out
+
+
+@pytest.mark.parametrize('with_files', [False, True], ids=['fields', 'files'])
+def test_failed_write_of_the_last_block_is_not_a_lost_answer(make_requests, fake_post, capsys, with_files):
+    """
+    requests reads a block of the body and then writes it to the socket. When the write of the last block
+    fails, the body is read to its end, but Telegram does not have the whole request: a repeat is safe.
+    A message is one block, so this is any message whose connection breaks right after it is opened.
+    """
+    error = requests.exceptions.ConnectionError('Connection aborted.', ConnectionResetError(104, 'Connection reset'))
+    post = fake_post(lambda url, kwargs: Cut(error, uploaded=len(kwargs['data'].getvalue())))
+    files = {'document': ('report.zip', io.BytesIO(b'z' * 100000))} if with_files else None
+    tg = make_requests(max_request_attempts=4, unconfirmed_retries=0)
+
+    assert tg.post('sendDocument', data=MESSAGE, files=files) is False
+
+    assert len(post.calls) == 4
+    out = ''.join(output_lines(capsys))
+    assert 'Telegram send failed after 4 attempts' in out
+    assert 'may have been delivered' not in out
+
+
+def test_body_is_in_flight_from_a_block_to_the_next_read():
+    body = tr_module._Body(b'x' * 40000)
+    assert body.in_flight is False
+
+    for length in (16384, 16384, 7232):
+        assert len(body.read(16384)) == length
+        assert body.in_flight is True
+
+    assert body.tell() == 40000
+    assert body.read(16384) == b''
+    assert body.in_flight is False
+
+    body.seek(0)
+    body.read(100)
+    assert body.in_flight is True
+    body.seek(0)
+    assert body.in_flight is False
+
+
+def test_body_read_to_its_end_in_another_way_counts_as_sent_in_full(make_requests, fake_post):
+    """
+    If the body is taken without read(), its position is all that is known: at the end it counts as sent,
+    which is the cautious answer.
+    """
+    def lost(url, kwargs):
+        body = kwargs['data']
+        size = len(body.getvalue())
+        body.seek(0)
+        assert body.readinto(bytearray(size)) == size
+        return requests.exceptions.ReadTimeout('Read timed out.')
+
+    post = fake_post(lost)
+
+    assert make_requests(max_request_attempts=5).post('sendMessage', data=MESSAGE) is False
+    assert len(post.calls) == 2
+
+
+def test_only_lost_answers_use_up_the_repeats(make_requests, fake_post):
+    """
+    Errors before the end of the upload and answers of the server are retried as before and are not counted.
+    """
+    lost = requests.exceptions.ReadTimeout('Read timed out.')
+    post = fake_post(
+        requests.exceptions.ConnectTimeout('Connection timed out'),
+        lost,
+        response(502, text=BAD_GATEWAY_HTML),
+        error_response(429, 'Too Many Requests: retry after 1', parameters={'retry_after': 1}),
+        Cut(requests.exceptions.ConnectionError('Connection aborted.'), uploaded=5),
+        lost,
+        response(200)
+    )
+
+    assert make_requests(max_request_attempts=10).post('sendMessage', data=MESSAGE) is False
+    assert len(post.calls) == 6
+
+
+@pytest.mark.parametrize('status_code', [500, 502, 503, 504])
+def test_5xx_answer_is_retried_on_every_attempt(make_requests, fake_post, capsys, status_code):
+    post = fake_post(response(status_code, text=BAD_GATEWAY_HTML))
+
+    assert make_requests(max_request_attempts=4, unconfirmed_retries=0).post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 4
+    out = ''.join(output_lines(capsys))
+    assert 'Telegram send failed after 4 attempts' in out
+    assert 'may have been delivered' not in out
+
+
+def test_upload_over_the_size_limit_that_breaks_off_names_the_limit(make_requests, fake_post, monkeypatch, capsys):
+    """
+    A server may close the connection instead of reading a body that is too big: the line says so.
+    """
+    monkeypatch.setattr(Config, 'MAX_DOCUMENT_SIZE', 1000000)
+    error = requests.exceptions.ConnectionError('Connection aborted.', ConnectionAbortedError(10053, 'aborted'))
+    post = fake_post(Cut(error, uploaded=1250000))
+    files = {'document': ('big.zip', io.BytesIO(b'z' * 3100000))}
+
+    assert make_requests(max_request_attempts=2).post('sendDocument', data=MESSAGE, files=files) is False
+
+    assert len(post.calls) == 2
+    lines = output_lines(capsys)
+    assert len(lines) == 3, lines
+    for line in lines[:2]:
+        assert line.endswith('. The upload stopped at 1 of 3 MB: the Bot API accepts files up to 1 MB'), line
+    assert lines[2].startswith('|WARNING| Telegram send failed after 2 attempts / '), lines
+
+
+class UnreadableAnswer(requests.Response):
+    """
+    An answer whose status came and whose body breaks off: reading the body raises. close() calls are counted.
+    """
+
+    def __init__(self, status_code: int, error: BaseException):
+        super().__init__()
+        self.status_code = status_code
+        self.error = error
+        self.closes = 0
+
+    @property
+    def content(self):
+        raise self.error
+
+    def close(self):
+        self.closes += 1
+
+
+BODY_ERRORS = [
+    pytest.param(
+        lambda: requests.exceptions.ChunkedEncodingError('Connection broken: IncompleteRead(6 bytes read)'),
+        id='ChunkedEncodingError'
+    ),
+    pytest.param(lambda: requests.exceptions.ConnectionError('Read timed out.'), id='ConnectionError'),
+    pytest.param(lambda: requests.exceptions.ContentDecodingError('failed to decode it'), id='ContentDecodingError'),
+    pytest.param(lambda: ConnectionResetError(104, 'Connection reset by peer'), id='ConnectionResetError'),
+    pytest.param(lambda: RuntimeError('The content for this response was already consumed'), id='RuntimeError'),
+]
+
+
+@pytest.mark.parametrize('make_error', BODY_ERRORS)
+def test_status_200_is_success_even_if_the_body_breaks_off(make_requests, fake_post, capsys, make_error):
+    """
+    Telegram accepted the request: an error while the rest of the answer is read must not send it again.
+    """
+    answer = UnreadableAnswer(200, make_error())
+    post = fake_post(answer)
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 1
+    assert answer.closes == 1
+    assert output_lines(capsys) == []
+
+
+@pytest.mark.parametrize('make_error', BODY_ERRORS)
+@pytest.mark.parametrize('status_code, calls, sleeps, expected', [
+    (400, 1, [], False), (502, 2, [0], True), (429, 2, [12], True)
+])
+def test_error_answer_whose_body_breaks_off_is_handled_by_its_status(
+        make_requests, fake_post, clock, capsys, make_error, status_code, calls, sleeps, expected
+):
+    answer = UnreadableAnswer(status_code, make_error())
+    post = fake_post(answer, response(200))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is expected
+
+    assert len(post.calls) == calls
+    assert clock.sleeps == sleeps
+    assert answer.closes == 1
+    lines = output_lines(capsys)
+    assert len(lines) == 1, lines
+    error = type(answer.error).__name__
+    assert lines[0].endswith(f"HTTP {status_code}: the body of the answer was not read ({error})"), lines
+
+
+@pytest.mark.parametrize('status_code', [200, 400, 502])
+def test_answer_is_closed_after_it_is_read(make_requests, fake_post, monkeypatch, status_code):
+    closes = []
+    answer = response(status_code)
+    monkeypatch.setattr(answer, 'close', lambda: closes.append(status_code))
+    fake_post(answer, response(200))
+
+    make_requests().post('sendMessage', data=MESSAGE)
+
+    assert closes == [status_code]
+
+
+@pytest.mark.parametrize('error', [
+    AttributeError("'PreparedRequest' object has no attribute 'prepare_body'"), MemoryError(), RuntimeError('boom'),
+], ids=lambda error: type(error).__name__)
+def test_any_error_while_the_body_is_built_returns_false_without_request(
+        make_requests, fake_post, monkeypatch, capsys, error
+):
+    post = fake_post(response(200))
+    monkeypatch.setattr(requests.PreparedRequest, 'prepare_body', failing_print(error))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is False
+
+    assert post.calls == []
+    lines = output_lines(capsys)
+    assert len(lines) == 1, lines
+    assert lines[0].startswith(f"|WARNING| Unable to prepare 'sendMessage': {type(error).__name__}"), lines
+
+
+# The least time a retry is started with
+
+def test_retry_is_not_started_without_time_to_wait_for_the_answer(make_requests, fake_post, clock):
+    post = fake_post(requests.exceptions.ConnectTimeout('Connection timed out'), duration=24)
+    tg = make_requests(max_request_attempts=10, interval=5, max_send_time=60, timeout=(30, 180))
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 2  # the third attempt would start with 2 s left
+    assert clock.sleeps == [5]
+    assert [kwargs['timeout'] for _, kwargs in post.calls] == [(30, 60), (30, 31)]
+
+
+def test_short_read_timeout_lets_retries_run_closer_to_the_deadline(make_requests, fake_post, clock):
+    post = fake_post(requests.exceptions.ConnectTimeout('Connection timed out'), duration=1)
+    tg = make_requests(max_request_attempts=10, interval=1, max_send_time=10, timeout=(2, 3))
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 4  # attempts start at 0, 2, 4 and 6 s; the fifth would start with 2 s left
+    assert [kwargs['timeout'] for _, kwargs in post.calls] == [(2, 3)] * 4
+
+
+def test_first_attempt_is_made_with_less_time_than_a_retry_needs(make_requests, fake_post):
+    """
+    The time reserve is asked of retries only: a short max_send_time does not keep the request from being sent.
+    """
+    post = fake_post(response(200))
+
+    assert make_requests(max_send_time=5, timeout=(30, 180)).post('sendMessage', data=MESSAGE) is True
+    assert [kwargs['timeout'] for _, kwargs in post.calls] == [(5, 5)]
+
+
+@pytest.mark.parametrize('late, timeouts', [
+    pytest.param(0, [(30, 60), (30, 55)], id='in time'),
+    pytest.param(44, [(30, 60), (11, 11)], id='11 s are left'),
+    pytest.param(45, [(30, 60), (10, 10)], id='10 s are left'),
+    pytest.param(45.5, [(30, 60)], id='9.5 s are left'),
+    pytest.param(54.5, [(30, 60)], id='half a second is left'),
+    pytest.param(500, [(30, 60)], id='the time is over'),
+])
+def test_retry_is_not_started_when_the_pause_took_the_time_for_the_answer(
+        make_requests, fake_post, clock, capsys, late, timeouts
+):
+    """
+    The time is enough when the pause starts, but the pause takes longer than asked. The retry would be sent
+    with a read timeout of the seconds that are left: it is not started with less than MIN_ATTEMPT_TIME.
+    """
+    clock.late = late
+    post = fake_post(requests.exceptions.ConnectTimeout('Connection timed out'))
+    tg = make_requests(max_request_attempts=2, interval=5, max_send_time=60, timeout=(30, 180))
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert [kwargs['timeout'] for _, kwargs in post.calls] == timeouts
+    assert clock.sleeps == [5]
+    assert flat(f"Telegram send failed after {len(timeouts)} attempts") in output(capsys)
+
+
+@pytest.mark.parametrize('timeout, expected', [
+    ((30, 180), 10), ((5, 4), 4), ((1, 10), 10), (7, 7), (60, 10), ((3, None), 10), ((None, 2.5), 2.5),
+])
+def test_min_attempt_time_is_the_read_timeout_up_to_ten_seconds(make_requests, timeout, expected):
+    assert tr_module.MIN_ATTEMPT_TIME == 10
+    assert make_requests(timeout=timeout)._get_min_attempt_time() == expected
+
+
+# Endless settings and pauses: nothing may reach time.sleep or a socket that cannot take it
+
+ENDLESS = float('inf')
+
+
+@pytest.mark.parametrize('retry_after', [ENDLESS, 10 ** 400, 1e300], ids=['inf', 'int too big for float', '1e300'])
+def test_429_with_an_endless_retry_after_gives_up_without_a_time_limit(make_requests, fake_post, clock, retry_after):
+    """
+    Without a time limit only the pause itself says that it is endless: its difference to the deadline is
+    not a number, and time.sleep raises OverflowError for it.
+    """
+    post = fake_post(error_response(429, 'Too Many Requests', parameters={'retry_after': retry_after}))
+
+    assert make_requests(max_send_time=ENDLESS).post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    assert clock.sleeps == []
+
+
+def test_endless_interval_gives_up_without_a_time_limit(make_requests, fake_post, clock):
+    post = fake_post(response(502, text=BAD_GATEWAY_HTML))
+
+    assert make_requests(interval=ENDLESS, max_send_time=ENDLESS).post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    assert clock.sleeps == []
+
+
+def test_pause_that_can_be_waited_is_waited_without_a_time_limit(make_requests, fake_post, clock):
+    post = fake_post(error_response(429, 'Too Many Requests', parameters={'retry_after': 3600}), response(200))
+
+    assert make_requests(max_send_time=ENDLESS).post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 2
+    assert clock.sleeps == [3602]
+
+
+@pytest.mark.parametrize('timeout, remaining, expected', [
+    (ENDLESS, ENDLESS, None),
+    ((30, ENDLESS), ENDLESS, (30, None)),
+    ((ENDLESS, ENDLESS), ENDLESS, (None, None)),
+    (ENDLESS, 50, 50),
+    ((ENDLESS, 20), 50, (50, 20)),
+    (1e300, ENDLESS, 2147483),
+    ((5, 10 ** 30), ENDLESS, (5, 2147483)),
+    ((5, ENDLESS), 30 * 86400, (5, 2147483)),
+    (3000000, 1e7, 2147483),
+    ((2147483, 2147484), ENDLESS, (2147483, 2147483)),
+    ((2000000, 2147482.5), ENDLESS, (2000000, 2147482.5)),
+])
+def test_endless_timeout_is_cut_to_the_time_left_or_means_no_timeout(make_requests, timeout, remaining, expected):
+    """
+    A socket takes no infinite timeout: socket.settimeout(inf) raises OverflowError. So it does on Windows
+    for a timeout above 2 ** 31 - 1 ms, which is cut to that many whole seconds.
+    """
+    assert tr_module.MAX_SOCKET_TIMEOUT == 2147483
+    assert make_requests(timeout=timeout)._get_timeout(remaining) == expected
+
+
+# Lost answers and cut uploads on real sockets
+
+SILENCE, RESET = 'silence', 'reset'
+CUT_ANSWER = b'HTTP/1.1 %s\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n{"ok":'
+
+
+class RawServer:
+    """
+    TCP server on 127.0.0.1 that plays one behaviour per connection, the last one repeats. SILENCE reads the
+    whole request and closes without an answer. RESET reads the headers and resets the connection while the body
+    is still being uploaded. Bytes are sent as the answer to the whole request, then the connection is closed.
+
+    :param rcvbuf: Size of the receive buffer: a small one keeps a big body from fitting into the socket buffers.
+    """
+
+    def __init__(self, *behaviours, rcvbuf: int = None):
+        self.behaviours = behaviours
+        self.requests = []
+        self._stop = threading.Event()
+        self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if rcvbuf:
+            self._listener.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+        self._listener.bind(('127.0.0.1', 0))
+        self._listener.listen(8)
+        self._listener.settimeout(0.05)
+        self.port = self._listener.getsockname()[1]
+        self._thread = threading.Thread(target=self._serve, name='raw-telegram', daemon=True)
+        self._thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                connection, _ = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+
+            try:
+                connection.settimeout(10)
+                self._play(connection, self.behaviours[min(len(self.requests), len(self.behaviours) - 1)])
+            except OSError:
+                pass
+            finally:
+                connection.close()
+
+    def _play(self, connection, behaviour):
+        received = b''
+        while b'\r\n\r\n' not in received:
+            block = connection.recv(65536)
+            if not block:
+                return
+            received += block
+
+        head, _, body = received.partition(b'\r\n\r\n')
+
+        if behaviour == RESET:
+            self.requests.append((head, None))
+            self._stop.wait(0.3)  # the client fills the socket buffers and waits to send the rest
+            linger = struct.pack('hh' if os.name == 'nt' else 'ii', 1, 0)
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)  # close() resets the connection
+            return
+
+        length = int(re.search(rb'(?i)content-length: *(\d+)', head).group(1))
+        while len(body) < length:
+            block = connection.recv(65536)
+            if not block:
+                break
+            body += block
+
+        self.requests.append((head, body))
+        if behaviour != SILENCE:
+            connection.sendall(behaviour)
+
+    def close(self):
+        self._stop.set()
+        self._thread.join(5)
+        self._listener.close()
+
+
+@pytest.fixture
+def raw_server():
+    servers = []
+
+    def _start(*behaviours, **kwargs):
+        server = RawServer(*behaviours, **kwargs)
+        servers.append(server)
+        return server
+
+    yield _start
+
+    for server in servers:
+        server.close()
+
+
+def sent_fields(server: RawServer) -> list:
+    return [dict(parse_qsl(body.decode('ascii'), keep_blank_values=True)) for _, body in server.requests]
+
+
+@pytest.mark.parametrize('retries, sent', [(1, 2), (0, 1)])
+def test_request_that_gets_no_answer_is_sent_again_only_unconfirmed_retries_times(
+        make_requests, real_network, raw_server, capsys, retries, sent
+):
+    """
+    Real requests and urllib3: the server reads the whole request and closes the connection without an answer.
+    """
+    server = raw_server(SILENCE)
+    tg = make_requests(timeout=(5, 5), unconfirmed_retries=retries)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert sent_fields(server) == [MESSAGE] * sent
+    out = output(capsys)
+    assert flat(f"Telegram send was not confirmed after {sent} attempts") in out
+    assert out.count(flat(SENT_IN_FULL)) == sent
+
+
+def test_request_that_gets_no_answer_and_then_an_answer_returns_true(make_requests, real_network, raw_server):
+    server = raw_server(SILENCE, b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{"ok":true}')
+    tg = make_requests(timeout=(5, 5))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert sent_fields(server) == [MESSAGE] * 2
+
+
+def test_200_whose_body_breaks_off_is_not_sent_again(make_requests, real_network, raw_server, capsys):
+    """
+    Real requests and urllib3: the status line and the headers of a 200 come, the body stops after 6 of 1000 bytes.
+    """
+    server = raw_server(CUT_ANSWER % b'200 OK')
+    tg = make_requests(timeout=(5, 5))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert sent_fields(server) == [MESSAGE]
+    assert output_lines(capsys) == []
+
+
+def test_400_whose_body_breaks_off_is_rejected_after_one_request(make_requests, real_network, raw_server, capsys):
+    server = raw_server(CUT_ANSWER % b'400 Bad Request')
+    tg = make_requests(timeout=(5, 5))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert sent_fields(server) == [MESSAGE]
+    lines = output_lines(capsys)
+    assert len(lines) == 1, lines
+    assert re.search(
+        r"^\|WARNING\| Telegram rejected 'sendMessage': HTTP 400: the body of the answer was not read \(\w+\)$",
+        lines[0]
+    ), lines
+
+
+def test_refused_connection_is_not_a_lost_answer(make_requests, real_network, capsys):
+    """
+    Real requests and urllib3: nothing of the body is read when the connection is refused, so every attempt is made.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(('127.0.0.1', 0))
+    port = listener.getsockname()[1]
+    listener.close()
+    tg = make_requests(timeout=(5, 5), max_request_attempts=2, unconfirmed_retries=0)
+    tg.tg_host = f"http://127.0.0.1:{port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    out = output(capsys)
+    assert flat('Telegram send failed after 2 attempts') in out
+    assert flat('may have been delivered') not in out
+
+
+def test_upload_reset_by_the_server_is_not_a_lost_answer(make_requests, real_network, raw_server, capsys):
+    """
+    Real requests and urllib3: the body is read block by block as it is uploaded, so after a reset in the middle
+    of an upload its position shows that the request was not sent in full, and every attempt is made.
+    The 8 MB of the body fit into the socket buffers of no system: Linux lets up to 4 MB wait in a send buffer.
+    """
+    server = raw_server(RESET, rcvbuf=16 * 1024)
+    tg = make_requests(timeout=(5, 5), max_request_attempts=3, unconfirmed_retries=0)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+    files = {'document': ('big.bin', io.BytesIO(bytes(range(256)) * 4 * 8192))}
+
+    assert tg.post('sendDocument', data=MESSAGE, files=files) is False
+
+    assert len(server.requests) == 3
+    out = output(capsys)
+    assert flat('Telegram send failed after 3 attempts') in out
+    assert flat('may have been delivered') not in out
+
+
+def wait_for(condition, timeout: float = 5) -> bool:
+    """
+    Waits for what a server thread does after the client is done. time.sleep is faked here, an Event is not.
+    """
+    waiter = threading.Event()
+
+    for _ in range(int(timeout / 0.01)):
+        if condition():
+            return True
+        waiter.wait(0.01)
+
+    return condition()
+
+
+@pytest.mark.parametrize('size, tail', [(0, b'report+is+ready'), (40000, b'--\r\n')], ids=['message', 'document'])
+def test_last_block_that_is_not_written_is_not_a_lost_answer(
+        make_requests, real_network, raw_server, monkeypatch, capsys, size, tail
+):
+    """
+    Real requests and urllib3: the write of the block that ends the body fails. requests has read the body
+    to its end by then, and still the server does not have the whole request: every attempt is made.
+    The error is not a reset: urllib3 goes on to read the answer after a reset while the request is sent.
+    """
+    real_send = http.client.HTTPConnection.send
+
+    def send(connection, data):
+        if bytes(data).endswith(tail):
+            raise ConnectionAbortedError(errno.ECONNABORTED, 'Software caused connection abort')
+        return real_send(connection, data)
+
+    monkeypatch.setattr(http.client.HTTPConnection, 'send', send)
+    server = raw_server(SILENCE)
+    tg = make_requests(timeout=(5, 5), max_request_attempts=3, unconfirmed_retries=0)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+    files = {'document': ('report.bin', io.BytesIO(b'z' * size))} if size else None
+
+    assert tg.post('sendDocument', data=MESSAGE, files=files) is False
+
+    assert wait_for(lambda: len(server.requests) == 3), server.requests
+    for head, body in server.requests:
+        assert len(body) < int(re.search(rb'(?i)content-length: *(\d+)', head).group(1))
+    out = output(capsys)
+    assert flat('Telegram send failed after 3 attempts') in out
+    assert flat('may have been delivered') not in out
+
+
+OK_ANSWER = b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{"ok":true}'
+
+
+def test_endless_read_timeout_without_a_time_limit_sends_the_request(make_requests, real_network, raw_server):
+    """
+    Real sockets: an infinite timeout does not reach socket.settimeout, which would raise OverflowError
+    after the request was sent.
+    """
+    server = raw_server(OK_ANSWER)
+    tg = make_requests(timeout=(5, ENDLESS), max_send_time=ENDLESS)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert sent_fields(server) == [MESSAGE]
+
+
+@pytest.mark.parametrize('timeout, max_send_time', [
+    pytest.param(1e300, ENDLESS, id='one number'),
+    pytest.param((5, 1e300), ENDLESS, id='read timeout'),
+    pytest.param((5, 3000000), 1e7, id='35 days with a time limit of 116 days'),
+    pytest.param((5, ENDLESS), 30 * 86400, id='endless with a time limit of 30 days'),
+])
+def test_timeout_too_long_for_a_socket_sends_the_request(
+        make_requests, real_network, raw_server, capsys, timeout, max_send_time
+):
+    """
+    Real sockets: socket.settimeout raises OverflowError for a timeout it cannot keep, on Windows above
+    24.8 days, and for the read timeout it does so after the request was sent. The timeout is cut instead.
+    """
+    server = raw_server(OK_ANSWER)
+    tg = make_requests(timeout=timeout, max_send_time=max_send_time, max_request_attempts=3)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert sent_fields(server) == [MESSAGE]
+    assert output_lines(capsys) == []
+
+
+def test_overflow_error_of_a_request_returns_false_after_one_attempt(make_requests, fake_post, clock, capsys):
+    """
+    An OverflowError fails the same way every time, so one attempt is made and nothing is raised.
+    """
+    post = fake_post(not_sent(OverflowError("timeout doesn't fit into C timeval")), response(200))
+
+    assert make_requests(max_request_attempts=3, interval=2).post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    assert clock.sleeps == []
+    assert output_lines(capsys) == [
+        "|WARNING| Unable to send 'sendMessage': OverflowError: timeout doesn't fit into C timeval"
+    ]

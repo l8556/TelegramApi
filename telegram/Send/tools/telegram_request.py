@@ -13,7 +13,6 @@ from urllib.parse import quote, urlsplit
 
 import requests
 from requests.exceptions import RequestException
-from requests.models import RequestEncodingMixin
 from rich.console import Console
 from rich.text import Text
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
@@ -25,10 +24,37 @@ from ...config import Config
 
 # Errors raised while talking to Telegram. RequestException covers ConnectTimeout, ReadTimeout, ConnectionError,
 # ChunkedEncodingError, SSLError and ProxyError; the rest are low-level errors that requests may let through.
-# ValueError is caught too but never retried: it fails the same way every time (InvalidURL, MissingSchema, an invalid
-# timeout, a proxy url or a redirect Location that urllib cannot parse).
-NETWORK_ERRORS = (RequestException, Urllib3HTTPError, HTTPException, OSError, ValueError)
+# ValueError and OverflowError are caught too but never retried: they fail the same way every time (InvalidURL,
+# MissingSchema, an invalid timeout, a proxy url or a redirect Location that urllib cannot parse).
+NETWORK_ERRORS = (RequestException, Urllib3HTTPError, HTTPException, OSError, ValueError, OverflowError)
 MAX_ERROR_LENGTH = 500
+# A retry is not started when less time than this is left (or less than the read timeout, if that is shorter):
+# its request would be sent, but the attempt could not wait for the answer.
+MIN_ATTEMPT_TIME = 10
+# The longest timeout that a socket takes on every platform: 2 ** 31 - 1 ms on Windows, about 24.8 days.
+# A longer one is cut to it: socket.settimeout would raise OverflowError, for the read timeout after
+# the request was sent.
+MAX_SOCKET_TIMEOUT = (2 ** 31 - 1) // 1000
+
+
+class _Body(io.BytesIO):
+    """
+    The body of a request. It tells whether the whole of it was written to the socket.
+
+    requests reads a block, writes it to the socket and only then reads the next one. Until that next read
+    the write of the block may still fail: in_flight is True. The read that finds nothing left means that
+    every block was written. A body read in another way counts as written once its end is reached.
+    """
+    in_flight = False
+
+    def read(self, *args) -> bytes:
+        block = super().read(*args)
+        self.in_flight = bool(block)
+        return block
+
+    def seek(self, *args) -> int:
+        self.in_flight = False
+        return super().seek(*args)
 
 
 class _LogConsole(Console):
@@ -66,13 +92,19 @@ class TelegramRequests:
     :param chat_id: ID of the chat where messages are sent.
     :param proxy: Proxy instance for HTTP connections.
     :param proxy_file: Path to a file containing proxy settings.
-    :param max_request_attempts: Maximum number of attempts of one post() call. Default is 10.
+    :param max_request_attempts: Maximum number of attempts of one post() call, at least one attempt is made.
+        Default is 10.
     :param interval: Pause between attempts in seconds. Default is 5.
     :param timeout: Timeout of one request: (connect, read) in seconds or one number for both.
         Files are uploaded in 16 KB blocks and the connect timeout limits each block,
         so it is also the longest time an upload may go without progress. Default is Config.REQUEST_TIMEOUT.
     :param max_send_time: Time limit of one post() call with all its retries, in seconds. It is checked between
-        attempts, and the timeouts of an attempt are cut to the time left. Default is Config.MAX_SEND_TIME.
+        attempts: the timeouts of an attempt are cut to the time left, and a retry is not started when less than
+        MIN_ATTEMPT_TIME seconds are left (less than the read timeout, if it is shorter).
+        Default is Config.MAX_SEND_TIME.
+    :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
+        came (a read timeout, a connection closed without an answer). Telegram may have accepted such a request,
+        so every repeat can post the message once more. Default is 1.
     """
     _API_HOST = Config.API_HOST
     _BOT_PATH = re.compile(r'/bot[^/\s]+')
@@ -86,13 +118,15 @@ class TelegramRequests:
             max_request_attempts: int = 10,
             interval: int = 5,
             timeout: Union[tuple, float, None] = None,
-            max_send_time: Optional[float] = None
+            max_send_time: Optional[float] = None,
+            unconfirmed_retries: int = 1
         ):
         self.auth = Auth(token=token, chat_id=chat_id)
         self.interval = interval
         self.max_request_attempts = max_request_attempts
         self.timeout = Config.REQUEST_TIMEOUT if timeout is None else timeout
         self.max_send_time = Config.MAX_SEND_TIME if max_send_time is None else max_send_time
+        self.unconfirmed_retries = unconfirmed_retries
         self.tg_host = Str.delete_last_slash(self._API_HOST)
         self.proxies: dict = self._get_proxies(proxy, proxy_file)
 
@@ -102,9 +136,11 @@ class TelegramRequests:
         """
         Sends a request to the Telegram Bot API. Never raises on network errors or error responses.
 
-        Network errors, 429 and 5xx responses are retried until the attempts run out or max_send_time passes.
-        Other 4xx responses are not retried. Files are read from the start, once, and the same body is sent
-        by every attempt.
+        Errors before and during the upload, 429 and 5xx responses are retried until the attempts run out or
+        max_send_time passes. Other 4xx responses are not retried. A request whose body was sent in full and
+        that got no answer may have been accepted by Telegram, so it is sent again only unconfirmed_retries times
+        (a request without a body is not counted). The body is built once, with the files read from their start,
+        and every attempt sends the same body.
 
         :param mode: Bot API method, e.g. 'sendMessage'.
         :param data: Form fields of the request.
@@ -115,72 +151,107 @@ class TelegramRequests:
         """
         attempts = self.max_request_attempts if max_request_attempts is None else max_request_attempts
         max_attempts = max(1, attempts or 1)
+        min_attempt_time = self._get_min_attempt_time()
+        target = self._describe(mode, files)
         start = time.monotonic()
         deadline = start + self.max_send_time
-        attempt, last_error = 0, 'no attempts were made'
+        attempt, unconfirmed, last_error = 0, 0, 'no attempts were made'
 
         try:
             body, headers = self._encode_body(data, files)
-        except (OSError, ValueError, TypeError) as e:
-            self._log(f"|WARNING| Unable to prepare {self._describe(mode, files)}: {self._error_text(e)}")
+            size = len(body.getvalue())
+        except Exception as e:
+            self._log(f"|WARNING| Unable to prepare {target}: {self._error_text(e)}")
             return False
 
         while attempt < max_attempts:
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            # The pause before a retry may have taken longer than asked (a suspended computer)
+            if remaining <= 0 or (attempt and remaining < min_attempt_time):
                 break
 
             attempt += 1
             if self.proxies:
                 self._log("|INFO| The message to Telegram will be sent via proxy")
 
-            if isinstance(body, io.BytesIO):
-                body.seek(0)
+            body.seek(0)
+            note = ''
 
             try:
                 response = requests.post(
                     self._get_url(mode),
-                    data=body,
+                    data=body if size else None,
                     headers=headers,
                     proxies=self.proxies,
                     timeout=self._get_timeout(remaining),
-                    allow_redirects=False
+                    allow_redirects=False,
+                    stream=True
                 )
             except NETWORK_ERRORS as e:
                 last_error = self._error_text(e)
 
-                if isinstance(e, ValueError):
-                    self._log(f"|WARNING| Unable to send {self._describe(mode, files)}: {last_error}")
+                if isinstance(e, (ValueError, OverflowError)):
+                    self._log(f"|WARNING| Unable to send {target}: {last_error}")
                     return False
+
+                uploaded = body.tell()
+                if size and uploaded >= size and not body.in_flight:
+                    unconfirmed += 1
+                    note = '. The request was sent in full: the message may have been delivered'
+                elif uploaded and size > Config.MAX_DOCUMENT_SIZE:
+                    note = (
+                        f". The upload stopped at {uploaded // 10 ** 6} of {size // 10 ** 6} MB: "
+                        f"the Bot API accepts files up to {Config.MAX_DOCUMENT_SIZE // 10 ** 6} MB"
+                    )
 
                 pause = self.interval
             else:
-                if response.status_code == 200:
+                status_code = response.status_code
+                if status_code == 200:
+                    # The status and the headers are enough: an answer that breaks off after them must not
+                    # send the request again
+                    self._close(response)
                     return True
 
                 body_json = self._parse_body(response)
                 last_error = self._shorten(
-                    self._hide_secrets(f"HTTP {response.status_code}: {body_json.get('description', body_json)}")
+                    self._hide_secrets(f"HTTP {status_code}: {body_json.get('description', body_json)}")
                 )
 
-                if response.status_code == 429:
+                if status_code == 429:
                     pause = self._get_retry_after(body_json) + 2
-                elif response.status_code < 500:
-                    self._log(f"|WARNING| Telegram rejected {self._describe(mode, files)}: {last_error}")
+                elif status_code < 500:
+                    self._log(f"|WARNING| Telegram rejected {target}: {last_error}")
                     return False
                 else:
                     pause = self.interval
 
-            self._log(f"|WARNING| Attempt {attempt}/{max_attempts} to send {self._describe(mode, files)} failed: {last_error}")
+            self._log(f"|WARNING| Attempt {attempt}/{max_attempts} to send {target} failed: {last_error}{note}")
 
-            if attempt >= max_attempts or time.monotonic() + pause >= deadline:
+            if unconfirmed > self.unconfirmed_retries:
                 break
 
-            time.sleep(pause)
+            # Not enough also when the pause is endless: the difference is then -inf or nan
+            enough_time = deadline - (time.monotonic() + pause) >= min_attempt_time
 
-        self._log(
-            f"|WARNING| Telegram send failed after {attempt} attempts / {time.monotonic() - start:.0f} s: {last_error}"
-        )
+            if attempt >= max_attempts or not enough_time:
+                break
+
+            try:
+                time.sleep(pause)
+            except (OverflowError, ValueError):  # A pause too long for the platform: an endless wait, so give up
+                break
+
+        elapsed = f"{attempt} attempts / {time.monotonic() - start:.0f} s"
+
+        if unconfirmed:
+            self._log(
+                f"|WARNING| Telegram send was not confirmed after {elapsed}: {last_error}. Attempts that sent "
+                f"the request in full and got no answer: {unconfirmed}, the message may have been delivered"
+            )
+        else:
+            self._log(f"|WARNING| Telegram send failed after {elapsed}: {last_error}")
+
         return False
 
     def _get_url(self, mode: str) -> str:
@@ -188,14 +259,31 @@ class TelegramRequests:
 
     def _get_timeout(self, remaining: float) -> Union[tuple, float, None]:
         """
-        Returns the request timeout, with every part cut down to the time left before the deadline (at least 1 s).
+        Returns the request timeout, with every part cut down to the time left before the deadline (at least 1 s)
+        and to MAX_SOCKET_TIMEOUT. A part that is endless even with the time left means no limit, like None:
+        a socket takes no infinite timeout.
         """
         limit = max(remaining, 1)
 
-        if isinstance(self.timeout, (tuple, list)):
-            return tuple(None if part is None else min(part, limit) for part in self.timeout)
+        def cut(part: Optional[float]) -> Optional[float]:
+            if part is None or min(part, limit) == math.inf:
+                return None
 
-        return None if self.timeout is None else min(self.timeout, limit)
+            return min(part, limit, MAX_SOCKET_TIMEOUT)
+
+        if isinstance(self.timeout, (tuple, list)):
+            return tuple(cut(part) for part in self.timeout)
+
+        return cut(self.timeout)
+
+    def _get_min_attempt_time(self) -> float:
+        """
+        Returns the least time that must be left to start a retry: MIN_ATTEMPT_TIME or the read timeout,
+        whichever is shorter. With less time the read timeout would be cut so much that the request is sent,
+        but its answer is not waited for.
+        """
+        read_timeout = self.timeout[-1] if isinstance(self.timeout, (tuple, list)) else self.timeout
+        return MIN_ATTEMPT_TIME if read_timeout is None else min(read_timeout, MIN_ATTEMPT_TIME)
 
     def _error_text(self, error: BaseException) -> str:
         return self._shorten(self._hide_secrets(f"{type(error).__name__}: {error}"))
@@ -252,19 +340,36 @@ class TelegramRequests:
             except Exception:
                 pass
 
-    @staticmethod
-    def _parse_body(response: requests.Response) -> dict:
+    @classmethod
+    def _parse_body(cls, response: requests.Response) -> dict:
         """
-        Parses the response body. Non-JSON bodies, e.g. an HTML 502 page of a proxy, become {'description': text}.
-        So do bodies nested too deep: json may still parse a nesting that str() cannot print.
+        Reads and parses the response body, then closes the response. Non-JSON bodies, e.g. an HTML 502 page
+        of a proxy, become {'description': text}. So do bodies nested too deep: json may still parse a nesting
+        that str() cannot print. A body that cannot be read (the connection broke after the status line)
+        becomes a description of that.
         """
         try:
-            body = response.json()
-            text = str(body)
-        except (ValueError, RecursionError):
-            return {'description': response.text}
+            try:
+                body = response.json()
+                text = str(body)
+            except (ValueError, RecursionError):
+                return {'description': response.text}
+        except Exception as e:
+            return {'description': f"the body of the answer was not read ({type(e).__name__})"}
+        finally:
+            cls._close(response)
 
         return body if isinstance(body, dict) else {'description': text}
+
+    @staticmethod
+    def _close(response: requests.Response) -> None:
+        """
+        Closes the response and its connection. Never raises.
+        """
+        try:
+            response.close()
+        except Exception:
+            pass
 
     @staticmethod
     def _get_retry_after(body: dict, default: int = 10) -> float:
@@ -281,22 +386,29 @@ class TelegramRequests:
         return default if math.isnan(retry_after) else max(retry_after, 0)
 
     @classmethod
-    def _encode_body(cls, data: Optional[dict], files: Optional[dict]) -> Tuple[object, Optional[dict]]:
+    def _encode_body(cls, data: Optional[dict], files: Optional[dict]) -> Tuple[_Body, Optional[dict]]:
         """
-        Builds the request body. With files, it is a multipart body in a BytesIO: requests and urllib3 then send it
-        in 16 KB blocks, and the connect timeout limits each block instead of the whole upload.
+        Builds the request body, urlencoded or multipart with files, once for all attempts. It is kept in a _Body:
+        requests and urllib3 then send it in 16 KB blocks, so the connect timeout limits each block instead of
+        the whole upload, and the body tells after a failed attempt whether it was sent in full.
 
         Text that cannot be encoded (e.g. lone surrogates) raises here, before any request is made.
 
-        :return: The body for requests' data argument and the headers to send with it.
+        :return: The body and the headers to send with it.
         """
-        if not files:
-            RequestEncodingMixin._encode_params(data)
-            return data, None
-
         cls._rewind(files)
-        content, content_type = RequestEncodingMixin._encode_files(files, data)
-        return io.BytesIO(content), {'Content-Type': content_type}
+        request = requests.PreparedRequest()
+        request.prepare_headers(None)
+        request.prepare_body(data, files or None)
+        content = request.body
+
+        if hasattr(content, 'read'):
+            content = content.read()
+        if isinstance(content, str):
+            content = content.encode('utf-8')
+
+        content_type = request.headers.get('Content-Type')
+        return _Body(content or b''), {'Content-Type': content_type} if content_type else None
 
     @staticmethod
     def _rewind(files: Optional[dict]) -> None:

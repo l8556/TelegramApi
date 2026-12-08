@@ -15,11 +15,16 @@ class Telegram:
     :param tmp_dir: Temporary directory for storing files. Default is system temporary directory.
     :param proxy: Proxy settings for HTTP connections.
     :param proxy_file: Path to a file containing proxy settings.
-    :param max_request_attempts: Maximum number of attempts to send requests. Default is 10.
+    :param max_request_attempts: Maximum number of attempts to send one request. Default is 10.
     :param interval: Interval between retries in seconds. Default is 5 seconds.
     :param timeout: Timeout of one request: (connect, read) in seconds or one number for both.
         Default is Config.REQUEST_TIMEOUT.
-    :param max_send_time: Time limit of one send with all its retries, in seconds. Default is Config.MAX_SEND_TIME.
+    :param max_send_time: Time limit of one request with all its retries, in seconds. A message or a document
+        is one request, a media group is one request for every Config.MAX_MEDIA_GROUP_LENGTH files, each with
+        its own limit. Default is Config.MAX_SEND_TIME.
+    :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
+        came. Telegram may have accepted such a request, so every repeat can post the message once more.
+        Default is 1.
     """
 
     def __init__(
@@ -32,11 +37,13 @@ class Telegram:
             max_request_attempts: int = 10,
             interval: int = 5,
             timeout: Union[tuple, float, None] = None,
-            max_send_time: Optional[float] = None
+            max_send_time: Optional[float] = None,
+            unconfirmed_retries: int = 1
     ):
         self.tmp_dir = tmp_dir
         self.requests = TelegramRequests(
-            token, chat_id, proxy, proxy_file, max_request_attempts, interval, timeout, max_send_time
+            token, chat_id, proxy, proxy_file, max_request_attempts, interval, timeout, max_send_time,
+            unconfirmed_retries
         )
 
     def send_message(self, message: str, out_msg: bool = False, parse_mode: str = None) -> None:

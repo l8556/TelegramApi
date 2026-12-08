@@ -20,6 +20,7 @@ import socket
 import sys
 import zipfile
 from types import SimpleNamespace
+from urllib.parse import parse_qsl
 
 import pytest
 import requests
@@ -46,6 +47,9 @@ ANSI_CODE = re.compile(r'\x1b\[[0-9;]*m')
 # rich markup, emoji codes and a trailing backslash: _log must print all of it as is.
 RICH_SYNTAX = u'[bold]build[/bold] [red]1[/] :x: :rocket: C:\\reports\\'
 LONE_SURROGATE = u'\ud800'
+URLENCODED = 'application/x-www-form-urlencoded'
+# requests raises these while it connects: nothing of the request body is sent
+CONNECT_ERRORS = (rexc.ConnectTimeout, rexc.ProxyError, rexc.SSLError)
 
 
 @pytest.fixture(autouse=True)
@@ -188,9 +192,13 @@ class FakeResponse(object):
         self.status_code = status_code
         self._body = {'ok': status_code == 200} if body is None else body
         self.text = json.dumps(self._body)
+        self.closed = 0
 
     def json(self):
         return self._body
+
+    def close(self):
+        self.closed += 1
 
 
 def make_files(directory, count, prefix='file'):
@@ -264,33 +272,41 @@ def fake_http(monkeypatch, *results):
     """
     Replaces requests.post used by TelegramRequests. Results: FakeResponse or exception instances, the last repeats.
 
-    A call takes data=dict without files, or data=BytesIO with a multipart body and its Content-Type header,
-    and must pass allow_redirects=False: the Bot API never redirects, and requests follows redirects by default.
+    A call takes data=BytesIO with an urlencoded body, or a multipart one when there are files, and its
+    Content-Type header. It must pass allow_redirects=False (the Bot API never redirects, and requests follows
+    redirects by default) and stream=True (the status of the answer is seen before its body is read).
     Every call is recorded with the fields and files decoded from its body and the position of the BytesIO
-    at the moment of the call. The body is read to the end, as a real upload would do.
+    at the moment of the call. The body is read like requests reads one that reaches the server: to the end,
+    and then once more for the block after the last one. An error of a connect (CONNECT_ERRORS) is raised
+    with nothing sent.
     """
     calls = []
 
-    def _post(url, data=None, headers=None, proxies=None, timeout=None, allow_redirects=True, **unexpected):
+    def _post(url, data=None, headers=None, proxies=None, timeout=None, allow_redirects=True, stream=False,
+              **unexpected):
         assert not unexpected, 'requests.post got unexpected arguments: {}'.format(sorted(unexpected))
         assert allow_redirects is False, 'requests.post must not follow redirects: allow_redirects={!r}'.format(
             allow_redirects
         )
+        assert stream is True, 'requests.post reads the body of the answer before post() sees its status'
+        assert isinstance(data, io.BytesIO), 'unexpected body {!r}, headers {!r}'.format(data, headers)
         call = SimpleNamespace(
             url=url, data=data, headers=headers, proxies=proxies, timeout=timeout, allow_redirects=allow_redirects,
-            position=None
+            position=data.tell()
         )
 
-        if isinstance(data, io.BytesIO):
-            assert headers['Content-Type'].startswith('multipart/form-data; boundary=')
-            call.position = data.tell()
-            call.fields, call.files = parse_multipart(data.read(), headers['Content-Type'])
+        if headers['Content-Type'] == URLENCODED:
+            call.fields = dict(parse_qsl(data.read().decode('ascii'), keep_blank_values=True, strict_parsing=True))
+            call.files = {}
         else:
-            assert isinstance(data, dict) and headers is None, 'unexpected body {!r}, headers {!r}'.format(data, headers)
-            call.fields, call.files = dict(data), {}
+            assert headers['Content-Type'].startswith('multipart/form-data; boundary=')
+            call.fields, call.files = parse_multipart(data.read(), headers['Content-Type'])
 
+        assert data.read() == b''
         calls.append(call)
         result = results[min(len(calls), len(results)) - 1]
+        if isinstance(result, CONNECT_ERRORS):
+            data.seek(0)
         if isinstance(result, BaseException):
             raise result
         return result
@@ -995,7 +1011,7 @@ def test_telegram_keeps_positional_order_of_old_arguments():
 
     assert parameters == [
         'self', 'token', 'chat_id', 'tmp_dir', 'proxy', 'proxy_file', 'max_request_attempts', 'interval',
-        'timeout', 'max_send_time'
+        'timeout', 'max_send_time', 'unconfirmed_retries'
     ]
 
 
@@ -1018,12 +1034,14 @@ def test_telegram_positional_arguments_reach_requests(tmp_path, monkeypatch):
 
 
 def test_telegram_forwards_timeout_and_max_send_time(tmp_path):
-    positional = Telegram(TOKEN, CHAT_ID, str(tmp_path), None, None, 2, 0, (4, 5), 42)
-    keywords = Telegram(token=TOKEN, chat_id=CHAT_ID, timeout=7.5, max_send_time=9)
+    positional = Telegram(TOKEN, CHAT_ID, str(tmp_path), None, None, 2, 0, (4, 5), 42, 3)
+    keywords = Telegram(token=TOKEN, chat_id=CHAT_ID, timeout=7.5, max_send_time=9, unconfirmed_retries=0)
 
     assert (positional.requests.timeout, positional.requests.max_send_time) == ((4, 5), 42)
     assert (positional.requests.max_request_attempts, positional.requests.interval) == (2, 0)
     assert (keywords.requests.timeout, keywords.requests.max_send_time) == (7.5, 9)
+    assert (positional.requests.unconfirmed_retries, keywords.requests.unconfirmed_retries) == (3, 0)
+    assert Telegram(token=TOKEN, chat_id=CHAT_ID).requests.unconfirmed_retries == 1
 
 
 def test_telegram_defaults_come_from_config(monkeypatch):
@@ -1047,7 +1065,7 @@ def test_telegram_send_message_passes_timeout_to_requests_post(monkeypatch, kwar
     assert calls[0].url.endswith('/sendMessage')
     assert calls[0].timeout == kwargs.get('timeout', Config.REQUEST_TIMEOUT)
     assert calls[0].allow_redirects is False
-    assert calls[0].headers is None and calls[0].proxies == {}
+    assert calls[0].headers == {'Content-Type': URLENCODED} and calls[0].proxies == {}
     assert calls[0].fields == {'chat_id': CHAT_ID, 'text': 'hello', 'parse_mode': Config.DEFAULT_PARSE_MOD}
     assert calls[0].files == {}
 
@@ -1158,7 +1176,7 @@ def test_telegram_send_media_group_forwards_max_request_attempts(tmp_path, monke
 @pytest.mark.parametrize('kwargs, attempts', [({}, 3), ({'max_request_attempts': 2}, 2)])
 def test_telegram_send_media_group_does_not_multiply_retries(tmp_path, monkeypatch, capsys, kwargs, attempts):
     opened = track_open(monkeypatch, media_group_module)
-    calls = fake_http(monkeypatch, rexc.ConnectionError('Max retries exceeded with url: /bot{}/x'.format(TOKEN)))
+    calls = fake_http(monkeypatch, rexc.ConnectTimeout('Max retries exceeded with url: /bot{}/x'.format(TOKEN)))
     paths = make_files(tmp_path, CHUNK + 1)
 
     Telegram(TOKEN, CHAT_ID, str(tmp_path), max_request_attempts=3, interval=0).send_media_group(paths, **kwargs)
@@ -1190,7 +1208,7 @@ def test_telegram_send_document_retry_uploads_the_whole_file_again(tmp_path, mon
     opened = track_open(monkeypatch, document_module)
     calls = fake_http(
         monkeypatch,
-        rexc.ReadTimeout('read timed out'),
+        rexc.ConnectTimeout('connect timed out'),
         rexc.ChunkedEncodingError('connection broken'),
         FakeResponse(502, 'not json'),
         FakeResponse(200)
@@ -1207,9 +1225,11 @@ def test_telegram_send_document_retry_uploads_the_whole_file_again(tmp_path, mon
     assert len(opened) == 1 and opened[0].closed
     assert plain(capsys.readouterr().out).splitlines() == [
         "|WARNING| Attempt {}/10 to send 'sendDocument' with files: report.csv failed: {}".format(number, error)
-        for number, error in enumerate(
-            ['ReadTimeout: read timed out', 'ChunkedEncodingError: connection broken', 'HTTP 502: not json'], start=1
-        )
+        for number, error in enumerate([
+            'ConnectTimeout: connect timed out',
+            'ChunkedEncodingError: connection broken. The request was sent in full: the message may have been delivered',
+            'HTTP 502: not json'
+        ], start=1)
     ]
 
 
@@ -1299,7 +1319,7 @@ def test_telegram_send_message_through_unparsable_proxy_url_returns_after_one_at
 
 @pytest.mark.parametrize('outcome', [
     FakeResponse(200),
-    rexc.ConnectionError(u'Соединение разорвано ✗'),
+    rexc.ConnectTimeout(u'Соединение не установлено ✗'),
 ], ids=['sent', 'failed'])
 def test_telegram_send_media_group_without_files_on_cp1252_stdout(tmp_path, monkeypatch, cp1252_stdout, outcome):
     calls = fake_http(monkeypatch, outcome)
@@ -1317,7 +1337,7 @@ def test_telegram_send_media_group_without_files_on_cp1252_stdout(tmp_path, monk
     lines = written(stdout).splitlines()
     assert lines[0] == as_cp1252(text)
     if failed:
-        error = u'ConnectionError: Соединение разорвано ✗'
+        error = u'ConnectTimeout: Соединение не установлено ✗'
         assert lines[1:3] == [
             as_cp1252(u"|WARNING| Attempt {}/2 to send 'sendMessage' failed: {}".format(number, error))
             for number in (1, 2)

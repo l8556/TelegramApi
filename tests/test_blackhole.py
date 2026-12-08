@@ -8,6 +8,7 @@ Every send runs in a daemon thread joined with a time limit, so a hang fails the
 The whole file takes about half a minute. To skip it: set TELEGRAM_SKIP_BLACKHOLE=1, or run pytest -k "not black_hole".
 """
 import os
+import re
 import socket
 import threading
 import time
@@ -182,9 +183,15 @@ def check_returned_fast(finished, elapsed, error, results):
 
 
 def check_output(capsys, attempts):
+    """
+    The last line is 'failed' when the request did not leave in full, and 'was not confirmed' when it fitted
+    into the socket buffers of the server that never reads it: which one depends on the size and the platform.
+    """
     out = capsys.readouterr().out
     assert TOKEN not in ''.join(out.split()), 'the bot token leaked to the output'
-    assert f"Telegram send failed after {attempts} attempts" in ' '.join(out.split())
+    assert re.search(
+        rf"Telegram send (failed|was not confirmed) after {attempts} attempts", ' '.join(out.split())
+    ), out
 
 
 def test_media_group_http_black_hole_returns(black_hole, big_file, capsys):
