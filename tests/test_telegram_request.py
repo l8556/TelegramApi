@@ -2904,3 +2904,96 @@ def test_overflow_error_of_a_request_returns_false_after_one_attempt(make_reques
     assert output_lines(capsys) == [
         "|WARNING| Unable to send 'sendMessage': OverflowError: timeout doesn't fit into C timeval"
     ]
+
+
+# The settings are checked when TelegramRequests is created
+
+@pytest.mark.parametrize('kwargs, attribute, expected', [
+    ({}, 'max_request_attempts', 10),
+    ({'max_request_attempts': None}, 'max_request_attempts', 10),
+    ({'max_request_attempts': '3'}, 'max_request_attempts', 3),
+    ({'max_request_attempts': 4.0}, 'max_request_attempts', 4),
+    ({'max_request_attempts': 0}, 'max_request_attempts', 1),
+    ({'max_request_attempts': -5}, 'max_request_attempts', 1),
+    ({}, 'interval', 5),
+    ({'interval': None}, 'interval', 5),
+    ({'interval': '2.5'}, 'interval', 2.5),
+    ({'interval': 0}, 'interval', 0),
+    ({}, 'timeout', Config.REQUEST_TIMEOUT),
+    ({'timeout': None}, 'timeout', Config.REQUEST_TIMEOUT),
+    ({'timeout': '30'}, 'timeout', 30),
+    ({'timeout': ['5', 7]}, 'timeout', (5, 7)),
+    ({'timeout': (None, 20)}, 'timeout', (None, 20)),
+    ({'timeout': (3, None)}, 'timeout', (3, None)),
+    ({}, 'max_send_time', Config.MAX_SEND_TIME),
+    ({'max_send_time': None}, 'max_send_time', Config.MAX_SEND_TIME),
+    ({'max_send_time': '90'}, 'max_send_time', 90),
+    ({'max_send_time': float('inf')}, 'max_send_time', float('inf')),
+    ({}, 'unconfirmed_retries', 1),
+    ({'unconfirmed_retries': None}, 'unconfirmed_retries', 1),
+    ({'unconfirmed_retries': '2'}, 'unconfirmed_retries', 2),
+    ({'unconfirmed_retries': 0}, 'unconfirmed_retries', 0),
+    ({'unconfirmed_retries': -1}, 'unconfirmed_retries', 0),
+])
+def test_setting_is_taken_as_a_number_and_none_means_the_default(kwargs, attribute, expected):
+    """
+    Settings often come from a config file or the environment: as text, or as None when they are not set.
+    """
+    assert getattr(TelegramRequests(token=TOKEN, chat_id=CHAT_ID, **kwargs), attribute) == expected
+
+
+def test_valid_numbers_are_kept_as_they_are():
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID, interval=2, timeout=(5, 7.5), max_send_time=90)
+
+    assert [type(value) for value in (tg.interval, tg.max_send_time, *tg.timeout)] == [int, int, int, float]
+
+
+@pytest.mark.parametrize('kwargs, message', [
+    ({'max_request_attempts': 'many'}, "max_request_attempts must be a whole number, got 'many'"),
+    ({'max_request_attempts': 2.5}, 'max_request_attempts must be a whole number, got 2.5'),
+    ({'max_request_attempts': float('inf')}, 'max_request_attempts must be a whole number, got inf'),
+    ({'max_request_attempts': [3]}, 'max_request_attempts must be a whole number, got [3]'),
+    ({'interval': -1}, 'interval must be a non-negative number, got -1'),
+    ({'interval': 'soon'}, "interval must be a non-negative number, got 'soon'"),
+    ({'interval': float('nan')}, 'interval must be a non-negative number, got nan'),
+    ({'timeout': 0}, 'timeout must be a positive number, got 0'),
+    ({'timeout': -3}, 'timeout must be a positive number, got -3'),
+    ({'timeout': 'fast'}, "timeout must be a positive number, got 'fast'"),
+    ({'timeout': {'connect': 5}}, "timeout must be a positive number, got {'connect': 5}"),
+    ({'timeout': (5,)}, 'timeout must be a number or a (connect, read) pair, got (5,)'),
+    ({'timeout': (1, 2, 3)}, 'timeout must be a number or a (connect, read) pair, got (1, 2, 3)'),
+    ({'timeout': (5, 0)}, 'timeout must be a positive number, got 0'),
+    ({'timeout': (5, 'x')}, "timeout must be a positive number, got 'x'"),
+    ({'max_send_time': 0}, 'max_send_time must be a positive number, got 0'),
+    ({'max_send_time': -10}, 'max_send_time must be a positive number, got -10'),
+    ({'max_send_time': '10 min'}, "max_send_time must be a positive number, got '10 min'"),
+    ({'max_send_time': 10 ** 400}, f"max_send_time must be a positive number, got {10 ** 400}"),
+    ({'interval': 10 ** 400}, f"interval must be a non-negative number, got {10 ** 400}"),
+    ({'unconfirmed_retries': 'no'}, "unconfirmed_retries must be a whole number, got 'no'"),
+    ({'unconfirmed_retries': 0.5}, 'unconfirmed_retries must be a whole number, got 0.5'),
+])
+def test_bad_setting_raises_value_error_when_the_instance_is_created(kwargs, message):
+    """
+    A wrong value fails where it is given, not on the first send at the end of a long run.
+    """
+    with pytest.raises(ValueError) as error:
+        TelegramRequests(token=TOKEN, chat_id=CHAT_ID, **kwargs)
+
+    assert str(error.value) == message
+
+
+@pytest.mark.parametrize('call_attempts, calls', [('2', 2), (3.0, 3), (0, 1), (-4, 1)])
+def test_max_request_attempts_of_a_call_is_taken_as_a_number(make_requests, fake_post, call_attempts, calls):
+    post = fake_post(requests.exceptions.ConnectTimeout('Connection timed out'))
+
+    assert make_requests().post('sendMessage', data={}, max_request_attempts=call_attempts) is False
+    assert len(post.calls) == calls
+
+
+def test_bad_max_request_attempts_of_a_call_raises_value_error_before_any_request(make_requests, fake_post):
+    post = fake_post(response(200))
+
+    with pytest.raises(ValueError, match='max_request_attempts must be a whole number'):
+        make_requests().post('sendMessage', data={}, max_request_attempts='twice')
+
+    assert post.calls == []

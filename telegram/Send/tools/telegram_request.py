@@ -105,9 +105,15 @@ class TelegramRequests:
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came (a read timeout, a connection closed without an answer). Telegram may have accepted such a request,
         so every repeat can post the message once more. Default is 1.
+    :raises ValueError: If one of these five settings is not a number (a whole number for max_request_attempts
+        and unconfirmed_retries), if interval is negative, or if timeout or max_send_time is not above zero.
+        max_request_attempts below 1 means 1, unconfirmed_retries below 0 means 0, None means the default.
     """
     _API_HOST = Config.API_HOST
     _BOT_PATH = re.compile(r'/bot[^/\s]+')
+    _DEFAULT_ATTEMPTS = 10
+    _DEFAULT_INTERVAL = 5
+    _DEFAULT_UNCONFIRMED_RETRIES = 1
 
     def __init__(
             self,
@@ -115,18 +121,20 @@ class TelegramRequests:
             chat_id: str = None,
             proxy: Proxy = None,
             proxy_file: str = None,
-            max_request_attempts: int = 10,
-            interval: int = 5,
+            max_request_attempts: Optional[int] = 10,
+            interval: Optional[float] = 5,
             timeout: Union[tuple, float, None] = None,
             max_send_time: Optional[float] = None,
-            unconfirmed_retries: int = 1
+            unconfirmed_retries: Optional[int] = 1
         ):
+        self.max_request_attempts = self._count('max_request_attempts', max_request_attempts, self._DEFAULT_ATTEMPTS, 1)
+        self.interval = self._number('interval', interval, self._DEFAULT_INTERVAL)
+        self.timeout = self._check_timeout(timeout)
+        self.max_send_time = self._number('max_send_time', max_send_time, Config.MAX_SEND_TIME, positive=True)
+        self.unconfirmed_retries = self._count(
+            'unconfirmed_retries', unconfirmed_retries, self._DEFAULT_UNCONFIRMED_RETRIES, 0
+        )
         self.auth = Auth(token=token, chat_id=chat_id)
-        self.interval = interval
-        self.max_request_attempts = max_request_attempts
-        self.timeout = Config.REQUEST_TIMEOUT if timeout is None else timeout
-        self.max_send_time = Config.MAX_SEND_TIME if max_send_time is None else max_send_time
-        self.unconfirmed_retries = unconfirmed_retries
         self.tg_host = Str.delete_last_slash(self._API_HOST)
         self.proxies: dict = self._get_proxies(proxy, proxy_file)
 
@@ -150,7 +158,7 @@ class TelegramRequests:
         :return: True if Telegram accepted the request, False otherwise.
         """
         attempts = self.max_request_attempts if max_request_attempts is None else max_request_attempts
-        max_attempts = max(1, attempts or 1)
+        max_attempts = self._count('max_request_attempts', attempts, self._DEFAULT_ATTEMPTS, 1)
         min_attempt_time = self._get_min_attempt_time()
         target = self._describe(mode, files)
         start = time.monotonic()
@@ -284,6 +292,68 @@ class TelegramRequests:
         """
         read_timeout = self.timeout[-1] if isinstance(self.timeout, (tuple, list)) else self.timeout
         return MIN_ATTEMPT_TIME if read_timeout is None else min(read_timeout, MIN_ATTEMPT_TIME)
+
+    @staticmethod
+    def _number(name: str, value, default: Optional[float], positive: bool = False) -> Optional[float]:
+        """
+        Checks a setting that is a number of seconds. None means the default, a numeric string is converted.
+
+        :raises ValueError: If the value is not a number, is negative, or is zero where it must be positive.
+        """
+        if value is None:
+            return default
+
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):  # OverflowError: an int too big for a number of seconds
+            number = float('nan')
+
+        if number != number or number < 0 or (positive and number == 0):
+            kind = 'positive' if positive else 'non-negative'
+            raise ValueError(f"{name} must be a {kind} number, got {value!r}")
+
+        return value if isinstance(value, (int, float)) else number
+
+    @staticmethod
+    def _count(name: str, value, default: int, minimum: int) -> int:
+        """
+        Checks a setting that is a number of times. None means the default, a value below the minimum means
+        the minimum, a numeric string is converted.
+
+        :raises ValueError: If the value is not a whole number.
+        """
+        if value is None:
+            return default
+
+        try:
+            number = float(value)
+            count = int(number)
+        except (TypeError, ValueError, OverflowError):
+            number = count = None
+
+        if count is None or count != number:
+            raise ValueError(f"{name} must be a whole number, got {value!r}")
+
+        return max(count, minimum)
+
+    @classmethod
+    def _check_timeout(cls, timeout) -> Union[tuple, float, None]:
+        """
+        Checks the timeout setting. None means Config.REQUEST_TIMEOUT. In a (connect, read) pair None means
+        no limit for that part.
+
+        :raises ValueError: If the timeout is not a positive number or a pair of them.
+        """
+        if timeout is None:
+            return Config.REQUEST_TIMEOUT
+
+        if isinstance(timeout, (tuple, list)):
+            if len(timeout) != 2:
+                raise ValueError(f"timeout must be a number or a (connect, read) pair, got {timeout!r}")
+
+            return tuple(None if part is None else cls._number('timeout', part, None, positive=True) for part in timeout)
+
+        return cls._number('timeout', timeout, None, positive=True)
 
     def _error_text(self, error: BaseException) -> str:
         return self._shorten(self._hide_secrets(f"{type(error).__name__}: {error}"))

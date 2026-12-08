@@ -25,6 +25,9 @@ class Telegram:
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came. Telegram may have accepted such a request, so every repeat can post the message once more.
         Default is 1.
+    :raises ValueError: If one of these five settings is not a number (a whole number for max_request_attempts
+        and unconfirmed_retries), if interval is negative, or if timeout or max_send_time is not above zero.
+        max_request_attempts below 1 means 1, unconfirmed_retries below 0 means 0, None means the default.
     """
 
     def __init__(
@@ -34,11 +37,11 @@ class Telegram:
             tmp_dir: str = gettempdir(),
             proxy: Proxy = None,
             proxy_file:  str = None,
-            max_request_attempts: int = 10,
-            interval: int = 5,
+            max_request_attempts: Optional[int] = 10,
+            interval: Optional[float] = 5,
             timeout: Union[tuple, float, None] = None,
             max_send_time: Optional[float] = None,
-            unconfirmed_retries: int = 1
+            unconfirmed_retries: Optional[int] = 1
     ):
         self.tmp_dir = tmp_dir
         self.requests = TelegramRequests(
