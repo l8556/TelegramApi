@@ -3,8 +3,10 @@ import time
 from http.client import HTTPException
 
 from requests import post
-from requests.exceptions import RequestException
+from requests.exceptions import InvalidProxyURL, RequestException
+from requests.utils import select_proxy
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
+from urllib3.util import parse_url
 
 from ..utils import Str
 from ..utils.log import log
@@ -36,6 +38,9 @@ class ProxyChecker:
         A check that was made and failed prints one line with the kind of the error. An answer that is
         already known is returned without a request and without a line.
 
+        A proxy url with a login and no host fails the check without a request, like any url that
+        requests refuses.
+
         :param proxies: Dictionary containing 'http' and 'https' URLs of the proxy server.
         :return: True if the proxy is reachable, False otherwise.
         """
@@ -49,9 +54,12 @@ class ProxyChecker:
         if failed_at is not None and time.monotonic() - failed_at < Config.PROXY_RECHECK_TIME:
             return False
 
+        url = f"{Str.delete_last_slash(Config.API_HOST)}/"
+
         try:
+            ProxyChecker._refuse_proxy_without_host(url, proxies)
             response = post(
-                f"{Str.delete_last_slash(Config.API_HOST)}/",
+                url,
                 proxies=proxies,
                 timeout=Config.PROXY_CHECK_TIMEOUT,
                 allow_redirects=False,
@@ -70,6 +78,28 @@ class ProxyChecker:
         ProxyChecker._failed_checks.pop(proxy_key, None)
         ProxyChecker._checked_proxies[proxy_key] = True
         return True
+
+    @staticmethod
+    def _refuse_proxy_without_host(url: str, proxies: dict) -> None:
+        """
+        Refuses the proxy url that requests would take from `proxies` for the url, if it has a login and
+        no host, like 'http://login:password@'.
+
+        requests refuses a proxy url without a host with an InvalidProxyURL, which fails the check. With
+        a login before the missing host it raises a TypeError instead: that is no error of a check and
+        would leave Telegram(). So such a url is refused here, in the way requests refuses the other ones.
+
+        :param url: The url of the request of the check.
+        :param proxies: The proxies of the check.
+        :raises InvalidProxyURL: If the proxy url has a login and no host.
+        """
+        try:
+            proxy = parse_url(str(select_proxy(url, proxies) or ''))
+        except ValueError:  # LocationParseError: requests refuses a url that cannot be parsed itself
+            return
+
+        if proxy.auth and not proxy.host:
+            raise InvalidProxyURL('The proxy url has a login and no host.')
 
     @staticmethod
     def _close(response) -> None:

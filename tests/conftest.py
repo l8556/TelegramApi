@@ -10,6 +10,7 @@ from telegram.Proxy.ProxyChecker import ProxyChecker
 from telegram.Send.tools import TelegramRequests
 
 log_module = importlib.import_module('telegram.utils.log')
+request_module = importlib.import_module('telegram.Send.tools.telegram_request')
 
 TOKEN = '123456789:TEST-token_secret-VALUE'
 CHAT_ID = '-1001234567890'
@@ -37,6 +38,17 @@ def default_log_output(monkeypatch):
     the handler is kept for the whole process.
     """
     monkeypatch.setattr(log_module, '_handler', None)
+
+
+@pytest.fixture(autouse=True)
+def no_token_filter_left():
+    """
+    Takes the filter of tokens off the logger of urllib3 and empties it, before and after every test:
+    the filter and its tokens are kept for the whole process.
+    """
+    request_module._TOKEN_FILTER.clear()
+    yield
+    request_module._TOKEN_FILTER.clear()
 
 
 @pytest.fixture(autouse=True)

@@ -15,16 +15,25 @@ without fields and files has no body. Redirects are never followed (allow_redire
 taken with stream=True: its status is seen before its body is read. The fake requests.post below checks this
 on every call.
 
-The output: every line goes through TelegramRequests._log, which prints rich.text.Text (no markup, no emoji codes)
-through a new _LogConsole per line, without wrapping, and falls back to an ASCII builtins.print if that fails.
+The answer: a 200 counts only with a body that is a JSON object with "ok": true. The body is read in blocks,
+up to MAX_ANSWER_SIZE and up to the deadline; a 200 whose body cannot be read to its end still counts.
+
+The output: every line goes through TelegramRequests._log, which gives it to telegram.utils.log.log: that prints
+rich.text.Text (no markup, no emoji codes) through a new _LogConsole per line, without wrapping, and falls back
+to an ASCII builtins.print if that fails. The reason of a failed post() is kept in last_error.
 """
+import builtins
 import collections
 import contextlib
 import errno
+import gzip
 import http.client
 import http.server
+import importlib
+import inspect
 import io
 import json
+import logging
 import os
 import re
 import socket
@@ -42,11 +51,15 @@ import urllib3
 from rich.console import Console
 from rich.live import Live
 
+import telegram
 import telegram.Send.tools.telegram_request as tr_module
+from telegram.Proxy import Proxy
 from telegram.Send.tools import TelegramRequests
 from telegram.config import Config
 
 from conftest import CHAT_ID, TOKEN
+
+log_module = importlib.import_module('telegram.utils.log')
 
 REAL_POST = requests.api.post
 CUT = tr_module.MAX_ERROR_LENGTH
@@ -467,7 +480,7 @@ def cp1251_stdout():
     return raw, io.TextIOWrapper(raw, encoding='cp1251', errors='strict', newline='\n', write_through=True)
 
 
-class ColorLogConsole(tr_module._LogConsole):
+class ColorLogConsole(log_module._LogConsole):
     """
     _LogConsole on a color terminal: the style of a line shows in the output as ANSI codes.
     """
@@ -501,19 +514,20 @@ def broken_pipe_calls(monkeypatch):
     Records the calls of _LogConsole.on_broken_pipe, which still run: the override itself is what is tested.
     """
     calls = []
-    original = tr_module._LogConsole.on_broken_pipe
+    original = log_module._LogConsole.on_broken_pipe
 
     def spy(self):
         calls.append(self)
         return original(self)
 
-    monkeypatch.setattr(tr_module._LogConsole, 'on_broken_pipe', spy)
+    monkeypatch.setattr(log_module._LogConsole, 'on_broken_pipe', spy)
     return calls
 
 
 def setup_print_case(tg, case: str) -> list:
     """
-    Sets up a post() that prints a line outside the retry loop: the proxy line, or a decorator line.
+    Sets up a post() that prints a line outside the retry loop: the proxy line, or the line about
+    a missing token or chat id.
 
     :return: The lines post() prints when requests.post returns 200 at once.
     """
@@ -522,9 +536,9 @@ def setup_print_case(tg, case: str) -> list:
         return ['|INFO| The message to Telegram will be sent via proxy']
     if case == 'no token':
         tg.auth.token = None
-        return ['pls check token']
+        return ["|WARNING| Unable to send 'sendMessage': the Telegram token is not set"]
     tg.auth.chat_id = None
-    return ['pls check chat id']
+    return ["|WARNING| Unable to send 'sendMessage': the chat id is not set"]
 
 
 BAD_GATEWAY_HTML = '<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1></body></html>'
@@ -1749,9 +1763,14 @@ DEEP_JSON = [
 
 @pytest.mark.parametrize('text', DEEP_JSON)
 def test_parse_body_of_deeply_nested_json_returns_text(text):
-    assert TelegramRequests._parse_body(response(502, text=text, content_type='application/json')) == {
-        'description': text
-    }
+    assert TelegramRequests._parse_body(text) == {'description': text}
+
+
+@pytest.mark.parametrize('text', DEEP_JSON)
+def test_read_body_of_deeply_nested_json_returns_text(make_requests, text):
+    answer = response(502, text=text, content_type='application/json')
+
+    assert make_requests()._read_body(answer, deadline=2000) == ({'description': text}, True)
 
 
 @pytest.mark.parametrize('text', DEEP_JSON)
@@ -1792,15 +1811,23 @@ UNPRINTABLE_BODIES = [
 ]
 
 
-def unprintable_response(status_code: int, body) -> requests.Response:
-    result = response(status_code, text=UNPRINTABLE_TEXT, content_type='application/json')
-    result.json = lambda **kwargs: body
-    return result
+def unprintable_response(monkeypatch, status_code: int, body) -> requests.Response:
+    """
+    An answer with the text UNPRINTABLE_TEXT that the json of the transport parses into `body`.
+    Any other text, as of the 200 that follows it, is parsed as usual.
+    """
+    def loads(text):
+        return body if text == UNPRINTABLE_TEXT else json.loads(text)
+
+    monkeypatch.setattr(tr_module, 'json', SimpleNamespace(loads=loads))
+    return response(status_code, text=UNPRINTABLE_TEXT, content_type='application/json')
 
 
 @pytest.mark.parametrize('make_body', UNPRINTABLE_BODIES)
-def test_parse_body_that_cannot_be_printed_returns_text(make_body):
-    result = TelegramRequests._parse_body(unprintable_response(502, make_body()))
+def test_parse_body_that_cannot_be_printed_returns_text(monkeypatch, make_body):
+    unprintable_response(monkeypatch, 502, make_body())
+
+    result = TelegramRequests._parse_body(UNPRINTABLE_TEXT)
 
     assert list(result) == ['description']
     assert result['description'] == UNPRINTABLE_TEXT
@@ -1813,9 +1840,9 @@ def test_parse_body_that_cannot_be_printed_returns_text(make_body):
     (429, 2, [12], True),  # no retry_after in the text: the default 10 + 2
 ])
 def test_body_that_cannot_be_printed_does_not_escape(
-        make_requests, fake_post, clock, capsys, make_body, status_code, calls, sleeps, expected
+        make_requests, fake_post, monkeypatch, clock, capsys, make_body, status_code, calls, sleeps, expected
 ):
-    post = fake_post(unprintable_response(status_code, make_body()), response(200))
+    post = fake_post(unprintable_response(monkeypatch, status_code, make_body()), response(200))
 
     assert make_requests(interval=1).post('sendMessage', data={}) is expected
 
@@ -2052,7 +2079,7 @@ def test_log_prints_any_text(capsys, text, expected):
 
 
 def test_log_style_none_prints_plain_text(monkeypatch, capsys):
-    monkeypatch.setattr(tr_module, '_LogConsole', ColorLogConsole)
+    monkeypatch.setattr(log_module, '_LogConsole', ColorLogConsole)
 
     TelegramRequests._log('|WARNING| a [b]warning[/b]')
     TelegramRequests._log('an echo of a [b]message[/b] :x:', style=None)
@@ -2144,9 +2171,9 @@ def test_broken_pipe_stdout_does_not_exit_or_escape_post(
     tg = make_requests(max_request_attempts=2)
     expected = attempt_lines(case)
     if case != 'network error':
-        decorator_lines = setup_print_case(tg, case)
+        case_lines = setup_print_case(tg, case)
         if case != 'proxy':
-            expected = decorator_lines
+            expected = case_lines
     monkeypatch.setattr(sys, 'stdout', broken_stdout)
 
     try:
@@ -2229,9 +2256,9 @@ def break_console(monkeypatch, where: str, error: BaseException) -> None:
     Makes the rich output of _log fail: its print(), or the creation of the console.
     """
     if where == 'print':
-        monkeypatch.setattr(tr_module._LogConsole, 'print', failing_print(error))
+        monkeypatch.setattr(log_module._LogConsole, 'print', failing_print(error))
     else:
-        monkeypatch.setattr(tr_module, '_LogConsole', failing_print(error))
+        monkeypatch.setattr(log_module, '_LogConsole', failing_print(error))
 
 
 @pytest.mark.parametrize('where', ['print', 'console'])
@@ -2279,7 +2306,7 @@ def test_failing_console_and_builtin_print_do_not_escape_post(make_requests, fak
     tg = make_requests(max_request_attempts=2)
 
     with monkeypatch.context() as patch:
-        patch.setattr(tr_module.builtins, 'print', failing_print(OSError(22, 'Invalid argument')))
+        patch.setattr(builtins, 'print', failing_print(OSError(22, 'Invalid argument')))
         result = tg.post('sendMessage', data={})
 
     assert result is False
@@ -2296,7 +2323,7 @@ def test_keyboard_interrupt_in_console_is_not_swallowed(make_requests, fake_post
     assert len(post.calls) == 1
 
 
-# The lines outside the retry loop: the proxy line and the lines of the decorators
+# The lines outside the retry loop: the proxy line and the line about a missing token or chat id
 
 @pytest.mark.parametrize('case', ['proxy', 'no token', 'no chat id'])
 def test_lines_outside_retry_loop_are_printed(make_requests, fake_post, capsys, case):
@@ -2346,7 +2373,7 @@ def test_failing_console_and_builtin_print_outside_retry_loop_do_not_escape_post
     break_console(monkeypatch, 'print', OSError(22, 'Invalid argument'))
 
     with monkeypatch.context() as patch:
-        patch.setattr(tr_module.builtins, 'print', failing_print(OSError(22, 'Invalid argument')))
+        patch.setattr(builtins, 'print', failing_print(OSError(22, 'Invalid argument')))
         result = tg.post('sendMessage', data={})
 
     assert result is (case == 'proxy')
@@ -2639,20 +2666,70 @@ def test_missing_token_or_chat_id_returns_false(make_requests, fake_post, capsys
     post = fake_post(response(200))
     tg = make_requests()
     setattr(tg.auth, field, value)
+    reason = 'the Telegram token is not set' if field == 'token' else 'the chat id is not set'
 
     assert tg.post('sendMessage', data={}) is False
     assert post.calls == []
-    assert output_lines(capsys) == ['pls check token' if field == 'token' else 'pls check chat id']
+    assert output_lines(capsys) == [f"|WARNING| Unable to send 'sendMessage': {reason}"]
+    assert tg.last_error == reason
 
 
-def test_missing_token_and_chat_id_prints_the_chat_id_line(make_requests, fake_post, capsys):
+def test_missing_token_and_chat_id_are_named_in_one_line(make_requests, fake_post, capsys):
     post = fake_post(response(200))
     tg = make_requests()
     tg.auth.token = tg.auth.chat_id = None
 
     assert tg.post('sendMessage', data={}) is False
     assert post.calls == []
-    assert output_lines(capsys) == ['pls check chat id']
+    assert output_lines(capsys) == [
+        "|WARNING| Unable to send 'sendMessage': the Telegram token and the chat id are not set"
+    ]
+    assert tg.last_error == 'the Telegram token and the chat id are not set'
+
+
+def test_line_about_missing_credentials_names_the_files(make_requests, fake_post, capsys, tmp_path):
+    path = tmp_path / 'report.csv'
+    path.write_bytes(b'a;b\n')
+    post = fake_post(response(200))
+    tg = make_requests()
+    tg.auth.chat_id = None
+
+    with open(str(path), 'rb') as file:
+        assert tg.post('sendDocument', data={}, files={'document': file}) is False
+        assert file.tell() == 0  # nothing of the file was read
+
+    assert post.calls == []
+    assert output_lines(capsys) == [
+        "|WARNING| Unable to send 'sendDocument' with files: report.csv: the chat id is not set"
+    ]
+
+
+@pytest.mark.parametrize('field', ['token', 'chat_id'])
+def test_missing_credentials_are_checked_before_the_arguments(make_requests, fake_post, field):
+    """
+    As before: without the token or the chat id post() returns False, whatever its other arguments are.
+    """
+    post = fake_post(response(200))
+    tg = make_requests()
+    setattr(tg.auth, field, None)
+
+    assert tg.post('sendMessage', data={'text': '\ud800'}, max_request_attempts='many') is False
+    assert post.calls == []
+
+
+def test_token_and_chat_id_are_checked_on_every_post(make_requests, fake_post, capsys):
+    post = fake_post(response(200))
+    tg = make_requests()
+    tg.auth.token = None
+
+    assert tg.post('sendMessage', data={}) is False
+
+    tg.auth.token = TOKEN
+
+    assert tg.post('sendMessage', data={}) is True
+    assert tg.last_error is None
+    assert len(post.calls) == 1
+    assert output_lines(capsys) == ["|WARNING| Unable to send 'sendMessage': the Telegram token is not set"]
 
 
 # _get_timeout
@@ -2730,11 +2807,11 @@ def test_hide_secrets_ignores_proxy_url_without_password(make_requests):
 def test_parse_body_returns_json_dict():
     body = {'ok': False, 'error_code': 400, 'description': 'Bad Request'}
 
-    assert TelegramRequests._parse_body(response(400, body)) == body
+    assert TelegramRequests._parse_body(json.dumps(body)) == body
 
 
 def test_parse_body_of_html_returns_description_with_text():
-    assert TelegramRequests._parse_body(response(502, text=BAD_GATEWAY_HTML)) == {'description': BAD_GATEWAY_HTML}
+    assert TelegramRequests._parse_body(BAD_GATEWAY_HTML) == {'description': BAD_GATEWAY_HTML}
 
 
 def test_parse_body_keeps_long_text_whole():
@@ -2743,19 +2820,44 @@ def test_parse_body_keeps_long_text_whole():
     """
     text = '<html>' + 'x' * 2000 + '</html>'
 
-    assert TelegramRequests._parse_body(response(504, text=text)) == {'description': text}
+    assert TelegramRequests._parse_body(text) == {'description': text}
 
 
 def test_parse_body_of_empty_body():
-    assert TelegramRequests._parse_body(response(502, text='')) == {'description': ''}
+    assert TelegramRequests._parse_body('') == {'description': ''}
 
 
 @pytest.mark.parametrize('body', NOT_DICT_BODIES)
 def test_parse_body_of_json_that_is_not_a_dict_returns_dict(body):
-    result = TelegramRequests._parse_body(json_response(500, body))
+    result = TelegramRequests._parse_body(json.dumps(body))
 
     assert isinstance(result, dict)
     assert result['description'] == str(body)
+
+
+# _read_body: the bounded read of the answer and its parsing
+
+@pytest.mark.parametrize('answer, expected', [
+    pytest.param(
+        lambda: response(400, {'ok': False, 'description': 'Bad Request'}),
+        {'ok': False, 'description': 'Bad Request'}, id='json object'
+    ),
+    pytest.param(lambda: response(200), {'ok': True, 'result': {}}, id='ok'),
+    pytest.param(lambda: response(502, text=BAD_GATEWAY_HTML), {'description': BAD_GATEWAY_HTML}, id='html'),
+    pytest.param(lambda: response(502, text=''), {'description': ''}, id='empty'),
+    pytest.param(lambda: json_response(500, [1, 2]), {'description': '[1, 2]'}, id='json list'),
+    pytest.param(
+        lambda: response(504, text='<html>' + 'x' * 2000 + '</html>'),
+        {'description': '<html>' + 'x' * 2000 + '</html>'}, id='long text is kept whole'
+    ),
+])
+def test_read_body_returns_the_parsed_body_and_closes_the_answer(make_requests, monkeypatch, answer, expected):
+    answer = answer()
+    closes = []
+    monkeypatch.setattr(answer, 'close', lambda: closes.append(1))
+
+    assert make_requests()._read_body(answer, deadline=2000) == (expected, True)
+    assert closes == [1]
 
 
 # _rewind
@@ -3292,18 +3394,25 @@ def test_upload_over_the_size_limit_that_breaks_off_names_the_limit(make_request
 
 class UnreadableAnswer(requests.Response):
     """
-    An answer whose status came and whose body breaks off: reading the body raises. close() calls are counted.
+    An answer whose status came and whose body breaks off: reading the body gives `start` and then raises.
+    close() calls are counted. The body is read in blocks: asking for all of it at once fails the test.
     """
 
-    def __init__(self, status_code: int, error: BaseException):
+    def __init__(self, status_code: int, error: BaseException, start: bytes = b''):
         super().__init__()
         self.status_code = status_code
         self.error = error
+        self.start = start
         self.closes = 0
+
+    def iter_content(self, chunk_size=1, decode_unicode=False):
+        if self.start:
+            yield self.start
+        raise self.error
 
     @property
     def content(self):
-        raise self.error
+        raise AssertionError('the body of the answer was read without a limit')
 
     def close(self):
         self.closes += 1
@@ -3322,18 +3431,28 @@ BODY_ERRORS = [
 
 
 @pytest.mark.parametrize('make_error', BODY_ERRORS)
-def test_status_200_is_success_even_if_the_body_breaks_off(make_requests, fake_post, capsys, make_error):
+@pytest.mark.parametrize('start', [
+    pytest.param(b'', id='at once'),
+    pytest.param(b'{"ok":', id='after its start'),
+    pytest.param(b'{"ok":false,"description":"Bad Requ', id='after a start that is not a success'),
+    pytest.param(b'<html><body>Access den', id='in a page'),
+])
+def test_status_200_is_success_even_if_the_body_breaks_off(make_requests, fake_post, capsys, make_error, start):
     """
     Telegram accepted the request: an error while the rest of the answer is read must not send it again.
+    What the body says is not known without its end, so the status decides.
     """
-    answer = UnreadableAnswer(200, make_error())
+    answer = UnreadableAnswer(200, make_error(), start)
     post = fake_post(answer)
+    tg = make_requests()
+    tg.last_error = 'an earlier failure'
 
-    assert make_requests().post('sendMessage', data=MESSAGE) is True
+    assert tg.post('sendMessage', data=MESSAGE) is True
 
     assert len(post.calls) == 1
     assert answer.closes == 1
     assert output_lines(capsys) == []
+    assert tg.last_error is None
 
 
 @pytest.mark.parametrize('make_error', BODY_ERRORS)
@@ -3343,7 +3462,7 @@ def test_status_200_is_success_even_if_the_body_breaks_off(make_requests, fake_p
 def test_error_answer_whose_body_breaks_off_is_handled_by_its_status(
         make_requests, fake_post, clock, capsys, make_error, status_code, calls, sleeps, expected
 ):
-    answer = UnreadableAnswer(status_code, make_error())
+    answer = UnreadableAnswer(status_code, make_error(), b'{"ok":false,"description":"Too Many Re')
     post = fake_post(answer, response(200))
 
     assert make_requests().post('sendMessage', data=MESSAGE) is expected
@@ -3523,6 +3642,7 @@ class RawServer:
     TCP server on 127.0.0.1 that plays one behaviour per connection, the last one repeats. SILENCE reads the
     whole request and closes without an answer. RESET reads the headers and resets the connection while the body
     is still being uploaded. Bytes are sent as the answer to the whole request, then the connection is closed.
+    A function is called with the connection after the whole request was read, to answer as it likes.
 
     :param rcvbuf: Size of the receive buffer: a small one keeps a big body from fitting into the socket buffers.
     """
@@ -3583,7 +3703,9 @@ class RawServer:
             body += block
 
         self.requests.append((head, body))
-        if behaviour != SILENCE:
+        if callable(behaviour):
+            behaviour(connection)
+        elif behaviour != SILENCE:
             connection.sendall(behaviour)
 
     def close(self):
@@ -4238,6 +4360,183 @@ def test_proxies_of_the_environment_that_cannot_be_read_do_not_stop_the_send(
     assert len(post.calls) == 1
 
 
+# A proxy url with a login and no host is not given to requests: it raises a TypeError there, which is not
+# an error of the network and would leave post()
+
+NO_HOST_REASON = 'the proxy url is not valid: it has a login and no host'
+NO_HOST_PROXY_URL = f"|WARNING| Unable to send 'sendMessage': {NO_HOST_REASON}"
+NO_HOST_URL = 'http://proxy-user:Pr0xy-S3cret@'
+
+
+@pytest.mark.parametrize('where', ['instance', 'environment'])
+@pytest.mark.parametrize('proxy_url', [
+    pytest.param(NO_HOST_URL, id='nothing after the @'),
+    pytest.param('http://proxy-user:Pr0xy-S3cret@:', id='colon without a port'),
+    pytest.param('http://proxy-user:Pr0xy-S3cret@:3128', id='port only'),
+    pytest.param('http://proxy-user:Pr0xy-S3cret@/', id='path only'),
+    pytest.param('http://proxy-user:Pr0xy-S3cret@?x=1', id='query only'),
+    pytest.param('http://proxy-user@', id='login without a password'),
+    pytest.param('http://:Pr0xy-S3cret@', id='password without a login'),
+    pytest.param('https://proxy-user:Pr0xy-S3cret@', id='https'),
+    pytest.param('socks5://proxy-user:Pr0xy-S3cret@', id='socks5'),
+    pytest.param('//proxy-user:Pr0xy-S3cret@', id='two slashes for a scheme'),
+])
+def test_proxy_url_with_a_login_and_no_host_is_not_given_to_requests(
+        make_requests, proxy_env, capsys, proxy_url, where
+):
+    """
+    requests.post is not called (the fake of the clock fixture fails the test), and one line says what is wrong
+    with the url. The url itself, which has the password, is not printed.
+    """
+    tg = make_requests(max_request_attempts=3)
+
+    if where == 'instance':
+        tg.proxies = {'https': proxy_url}
+    else:
+        proxy_env(HTTPS_PROXY=proxy_url)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert output_lines(capsys) == [NO_HOST_PROXY_URL]
+    assert tg.last_error == NO_HOST_REASON
+
+
+@pytest.mark.parametrize('where', ['instance', 'environment'])
+@pytest.mark.parametrize('scheme', ['http', 'https'])
+def test_real_requests_do_not_get_a_proxy_url_with_a_login_and_no_host(
+        make_requests, real_network, proxy_env, monkeypatch, clock, capsys, scheme, where
+):
+    """
+    Real requests: nothing but the check of the proxy url stands between post() and requests.post here.
+    Without the check this raises TypeError: sequence item 1: expected str instance, NoneType found.
+    """
+    monkeypatch.setattr(socket, 'getaddrinfo', _no_dns)
+    tg = make_requests(max_request_attempts=2, interval=2, api_host=f"{scheme}://127.0.0.1:9")
+
+    if where == 'instance':
+        tg.proxies = {'http': NO_HOST_URL, 'https': NO_HOST_URL}
+    else:
+        proxy_env(HTTP_PROXY=NO_HOST_URL, HTTPS_PROXY=NO_HOST_URL)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert clock.sleeps == []
+    assert output_lines(capsys) == [NO_HOST_PROXY_URL]
+
+
+@pytest.mark.parametrize('proxy_url', [
+    pytest.param('http://:3128', id='no login and no host'),
+    pytest.param('http://', id='a scheme only'),
+    pytest.param('http://@', id='an @ without a login'),
+    pytest.param('http://proxy-user:Pr0xy-S3cret@[', id='address that cannot be parsed'),
+    pytest.param('http://proxy-user:Pr0xy-S3cret@10.0.0.1', id='host without a port'),
+    pytest.param('http://proxy-user:Pr0xy-S3cret@10.0.0.1:99999', id='port out of range'),
+])
+def test_other_proxy_urls_without_a_usable_address_are_left_to_requests(make_requests, fake_post, proxy_url):
+    """
+    Only a login without a host is refused before the request. requests refuses the other urls that are not
+    valid itself, with an InvalidURL or another ValueError: post() takes those (see VALUE_ERRORS).
+    """
+    post = fake_post(response(200))
+    tg = make_requests()
+    tg.proxies = {'https': proxy_url}
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert len(post.calls) == 1
+
+
+def test_real_requests_refuse_a_proxy_url_without_a_login_and_a_host_themselves(
+        make_requests, real_network, monkeypatch, clock, capsys
+):
+    """
+    Real requests: the url that post() leaves to requests ends in one line too, and nothing is raised.
+    """
+    monkeypatch.setattr(socket, 'getaddrinfo', _no_dns)
+    tg = make_requests(max_request_attempts=2, interval=2, api_host='http://127.0.0.1:9')
+    tg.proxies = {'http': 'http://:3128', 'https': 'http://:3128'}
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert clock.sleeps == []
+    lines = output_lines(capsys)
+    assert lines[:-1] == ['|INFO| The message to Telegram will be sent via proxy']
+    assert lines[-1].startswith("|WARNING| Unable to send 'sendMessage': InvalidProxyURL: "), lines
+
+
+@pytest.mark.parametrize('own, environment', [
+    pytest.param({'http': NO_HOST_URL}, {}, id='own proxy of another scheme'),
+    pytest.param({}, {'HTTP_PROXY': NO_HOST_URL}, id='proxy of another scheme in the environment'),
+    pytest.param({}, {'HTTPS_PROXY': NO_HOST_URL, 'NO_PROXY': 'api.telegram.org'}, id='NO_PROXY has the API host'),
+    pytest.param({'https': WHOLE_URL}, {'HTTPS_PROXY': NO_HOST_URL}, id='own proxy instead of the environment'),
+    pytest.param({'https': None}, {'HTTPS_PROXY': NO_HOST_URL}, id='own proxy of the scheme is None'),
+])
+def test_proxy_url_without_a_host_that_requests_does_not_take_for_the_request_is_ignored(
+        make_requests, fake_post, proxy_env, own, environment
+):
+    post = fake_post(response(200))
+    proxy_env(**environment)
+    tg = make_requests()
+    tg.proxies = own
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert len(post.calls) == 1
+
+
+@pytest.mark.parametrize('own, environment', [
+    pytest.param({'https': NO_HOST_URL, 'http': WHOLE_URL}, {}, id='own proxy of the scheme'),
+    pytest.param({'https://api.telegram.org': NO_HOST_URL, 'https': WHOLE_URL}, {}, id='own proxy of the API host'),
+    pytest.param({'all': NO_HOST_URL}, {'HTTP_PROXY': WHOLE_URL}, id='own proxy of all schemes'),
+    pytest.param({'http': WHOLE_URL}, {'HTTPS_PROXY': NO_HOST_URL}, id='environment for the scheme without an own proxy'),
+    pytest.param({}, {'ALL_PROXY': NO_HOST_URL}, id='ALL_PROXY'),
+])
+def test_proxy_url_without_a_host_that_requests_takes_for_the_request_is_found(
+        make_requests, proxy_env, capsys, own, environment
+):
+    proxy_env(**environment)
+    tg = make_requests()
+    tg.proxies = own
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert output_lines(capsys) == [NO_HOST_PROXY_URL]
+
+
+def test_proxy_url_that_is_cut_and_has_no_host_is_reported_as_cut(make_requests, capsys):
+    """
+    The check of the characters comes first: its line tells how to write the password.
+    """
+    tg = make_requests()
+    tg.proxies = {'https': 'http://proxy-user:S3cr3t/pw@'}
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert output_lines(capsys) == [CUT_PROXY_URL]
+
+
+def test_proxies_that_cannot_be_read_are_not_taken_for_a_proxy_url_without_a_host(
+        make_requests, fake_post, proxy_env, monkeypatch
+):
+    post = fake_post(response(200))
+    monkeypatch.setattr(tr_module, 'get_environ_proxies', failing_print(OSError('the registry cannot be read')))
+    tg = make_requests()
+    tg.proxies = {'https': NO_HOST_URL}
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert len(post.calls) == 1
+
+
+def test_proxy_url_checks_and_the_request_use_one_url(make_requests, fake_post, monkeypatch):
+    """
+    The url that the proxy is selected for is the one that is given to requests.post.
+    """
+    post = fake_post(response(200))
+    checked = []
+    tg = make_requests()
+    monkeypatch.setattr(TelegramRequests, '_proxy_url_is_cut', lambda self, url: checked.append(url))
+    monkeypatch.setattr(TelegramRequests, '_proxy_url_has_no_host', lambda self, url: checked.append(url))
+
+    assert tg.post('sendDocument', data=MESSAGE) is True
+    assert checked == [post.calls[0][0]] * 2 == [f"https://api.telegram.org/bot{TOKEN}/sendDocument"] * 2
+
+
 # The settings are checked when TelegramRequests is created
 
 @pytest.mark.parametrize('kwargs, attribute, expected', [
@@ -4382,7 +4681,7 @@ class ProxiedStdout(io.StringIO):
 def test_log_prints_through_the_stdout_of_a_rich_live_display(monkeypatch):
     stdout = ProxiedStdout()
     monkeypatch.setattr(sys, 'stdout', stdout)
-    monkeypatch.setattr(tr_module, '_LogConsole', failing_print(AssertionError('a second console was made')))
+    monkeypatch.setattr(log_module, '_LogConsole', failing_print(AssertionError('a second console was made')))
 
     TelegramRequests._log('|WARNING| [bold]line[/bold] :x:')
 
@@ -4403,3 +4702,1826 @@ def test_log_line_with_carriage_returns_is_printed_under_a_rich_live_display():
 
     for line in ('HTTP 502: <html>', '<head><title>502 Bad Gateway</title></head>', '</html>'):
         assert line in shown.getvalue()
+
+
+# The answer to a request: a 200 is a success only with a body that is a JSON object with "ok": true
+
+NOT_OK = 'HTTP 200 without "ok": true: '
+ANSWER_BLOCK = tr_module.ANSWER_BLOCK_SIZE
+MAX_ANSWER = tr_module.MAX_ANSWER_SIZE
+BLOCKED_PAGE = '<html><body>Access to this site is blocked</body></html>'
+NOT_READ_IN_TIME = 'the body of the answer was not read (the time limit has passed)'
+
+
+class StreamedAnswer(requests.Response):
+    """
+    An answer whose body arrives block by block, as from a socket. Every block takes `seconds` of the clock
+    to arrive, and so does the read that finds the end of the body. An exception among the blocks is raised
+    in its place. Reading the body in any other way than in blocks fails the test.
+
+    `handed` counts the blocks that were handed out, `ended` tells whether the end of the body was reached,
+    `sizes` has the block size of every reading, close() calls are counted.
+    """
+
+    def __init__(self, status_code: int, blocks, clock: FakeClock = None, seconds: float = 0):
+        super().__init__()
+        self.status_code = status_code
+        self.headers['Content-Type'] = 'application/json'
+        self.encoding = 'utf-8'
+        self.blocks = blocks
+        self.clock = clock
+        self.seconds = seconds
+        self.handed = 0
+        self.ended = False
+        self.sizes = []
+        self.closes = 0
+
+    def iter_content(self, chunk_size=1, decode_unicode=False):
+        self.sizes.append(chunk_size)
+
+        for block in self.blocks:
+            self._wait()
+            if isinstance(block, BaseException):
+                raise block
+            self.handed += 1
+            yield block
+
+        self._wait()
+        self.ended = True
+
+    def _wait(self):
+        if self.clock is not None:
+            self.clock.now += self.seconds
+
+    @property
+    def content(self):
+        raise AssertionError('the body of the answer was read without a limit')
+
+    def close(self):
+        self.closes += 1
+
+
+def ok_body(size: int) -> bytes:
+    """
+    A JSON object with "ok": true that takes exactly `size` bytes.
+    """
+    start = b'{"ok": true, "result": "'
+    return start + b'x' * (size - len(start) - 2) + b'"}'
+
+
+@pytest.mark.parametrize('text', [
+    '{"ok": true}',
+    '{"ok":true,"result":{"message_id":7}}',
+    ' {"result": [], "ok": true}\r\n',
+    '{"ok": true, "description": "a description does not matter"}',
+])
+@pytest.mark.parametrize('content_type', ['application/json', 'text/html', 'text/plain; charset=utf-8'])
+def test_200_with_ok_true_is_a_success(make_requests, fake_post, capsys, text, content_type):
+    post = fake_post(response(200, text=text, content_type=content_type))
+    tg = make_requests()
+    tg.last_error = 'an earlier failure'
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 1
+    assert tg.last_error is None
+    assert output_lines(capsys) == []
+
+
+NOT_OK_BODIES = [
+    pytest.param(BLOCKED_PAGE, BLOCKED_PAGE, id='html page'),
+    pytest.param('{"ok": false}', "{'ok': False}", id='ok false'),
+    pytest.param(
+        '{"ok": false, "error_code": 401, "description": "Unauthorized"}', 'Unauthorized',
+        id='ok false with a description'
+    ),
+    pytest.param('{"result": {"message_id": 1}}', "{'result': {'message_id': 1}}", id='no ok'),
+    pytest.param('{"ok": "true"}', "{'ok': 'true'}", id='ok is a text'),
+    pytest.param('{"ok": 1}', "{'ok': 1}", id='ok is a number'),
+    pytest.param('{"ok": null}', "{'ok': None}", id='ok is null'),
+    pytest.param('{"OK": true}', "{'OK': True}", id='another case'),
+    pytest.param('{}', '{}', id='empty object'),
+    pytest.param('[]', '[]', id='empty list'),
+    pytest.param('[{"ok": true}]', "[{'ok': True}]", id='list with an ok object'),
+    pytest.param('true', 'True', id='true'),
+    pytest.param('"ok"', 'ok', id='json string'),
+    pytest.param('null', 'None', id='null'),
+    pytest.param('{"ok": true', '{"ok": true', id='object without its end'),
+    pytest.param('{"ok": true} and more', '{"ok": true} and more', id='text after the object'),
+    pytest.param('ok', 'ok', id='plain text'),
+    pytest.param('', 'an empty body', id='empty body'),
+]
+
+
+@pytest.mark.parametrize('text, shown', NOT_OK_BODIES)
+def test_200_without_ok_true_is_a_failure_and_is_not_retried(make_requests, fake_post, clock, capsys, text, shown):
+    """
+    A filtering gateway answers a blocked site with 200 and its own page: nothing reached the chat.
+    """
+    post = fake_post(response(200, text=text, content_type='application/json'), response(200))
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    assert clock.sleeps == []
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}{shown}"]
+    assert tg.last_error == f"{NOT_OK}{shown}"
+
+
+def test_200_with_an_empty_description_is_not_called_an_empty_body(make_requests, fake_post, capsys):
+    """
+    Only a body without any bytes is an empty one.
+    """
+    post = fake_post(response(200, text='{"ok": false, "description": ""}'))
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    assert capsys.readouterr().out.rstrip() == "|WARNING| Telegram rejected 'sendMessage': HTTP 200 without \"ok\": true:"
+    assert tg.last_error == 'HTTP 200 without "ok": true:'
+
+
+def test_200_without_ok_true_names_the_files(make_requests, fake_post, capsys):
+    fake_post(response(200, text=BLOCKED_PAGE))
+    files = {'document': ('report.csv', b'a;b\n')}
+
+    assert make_requests().post('sendDocument', data=MESSAGE, files=files) is False
+    assert output_lines(capsys) == [
+        f"|WARNING| Telegram rejected 'sendDocument' with files: report.csv: {NOT_OK}{BLOCKED_PAGE}"
+    ]
+
+
+def test_body_of_a_200_without_ok_true_is_masked_and_cut(make_requests, fake_post, capsys):
+    tg = make_requests()
+    page = f"<html>Blocked: {tg._get_url('sendMessage')} " + 'x' * 2000 + '</html>'
+    fake_post(response(200, text=page))
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    masked = f"{NOT_OK}<html>Blocked: https://api.telegram.org/bot***/sendMessage " + 'x' * 2000
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': {masked[:CUT]}..."]
+    assert tg.last_error == f"{masked[:CUT]}..."
+
+
+@pytest.mark.parametrize('make_body', UNPRINTABLE_BODIES)
+def test_200_with_a_body_that_cannot_be_printed_is_a_failure(make_requests, fake_post, monkeypatch, capsys, make_body):
+    post = fake_post(unprintable_response(monkeypatch, 200, make_body()))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}{UNPRINTABLE_TEXT}"]
+
+
+@pytest.mark.parametrize('text', DEEP_JSON)
+def test_200_with_a_deeply_nested_body_is_a_failure(make_requests, fake_post, capsys, text):
+    post = fake_post(response(200, text=text, content_type='application/json'))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    lines = output_lines(capsys)
+    assert len(lines) == 1 and lines[0].endswith(f": {NOT_OK}{text[:CUT - len(NOT_OK)]}..."), lines
+
+
+def test_body_of_the_answer_is_never_asked_for_as_a_whole(make_requests, fake_post):
+    """
+    response.content, .text and .json() of requests read a body of any size for any time: the fake fails on them.
+    """
+    answers = [
+        StreamedAnswer(502, [b'<html>', b'502 Bad Gateway', b'</html>']),
+        StreamedAnswer(429, [b'{"ok":false,"description":"Too Many Requests",', b'"parameters":{"retry_after":1}}']),
+        StreamedAnswer(200, [b'{"ok"', b':true}']),
+    ]
+    post = fake_post(*answers)
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 3
+    assert [(answer.ended, answer.closes, answer.sizes) for answer in answers] == [(True, 1, [ANSWER_BLOCK])] * 3
+
+
+def test_answer_is_put_together_from_its_blocks(make_requests, fake_post, clock, capsys):
+    description = 'Bad Request: ' + 'chat not found ' * 20
+    body = json.dumps({'ok': False, 'error_code': 400, 'description': description}).encode('utf-8')
+    answer = StreamedAnswer(400, [body[index:index + 7] for index in range(0, len(body), 7)])
+    fake_post(answer)
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is False
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': HTTP 400: {description}"]
+
+
+def test_429_read_in_blocks_keeps_its_retry_after(make_requests, fake_post, clock):
+    body = json.dumps({'ok': False, 'description': 'Too Many Requests', 'parameters': {'retry_after': 7}}).encode()
+    post = fake_post(StreamedAnswer(429, [body[:20], body[20:]]), response(200))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 2
+    assert clock.sleeps == [9]
+
+
+# The size of the answer
+
+def test_limits_of_the_answer():
+    assert MAX_ANSWER == 2 ** 20
+    assert ANSWER_BLOCK == 16384
+
+
+def test_200_body_of_exactly_the_size_limit_is_read_whole(make_requests, fake_post, capsys):
+    answer = response(200)
+    answer._content = ok_body(MAX_ANSWER)
+    fake_post(answer)
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is True
+    assert output_lines(capsys) == []
+
+
+def test_200_body_one_byte_over_the_size_limit_is_a_failure(make_requests, fake_post, clock, capsys):
+    """
+    Even with "ok": true at its start: the Bot API does not answer a send with a megabyte.
+    """
+    answer = response(200)
+    answer._content = ok_body(MAX_ANSWER + 1)
+    post = fake_post(answer, response(200))
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    assert clock.sleeps == []
+    reason = f'{NOT_OK}the answer is longer than 1,048,576 bytes: {{"ok": true, "result": "' + 'x' * CUT
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': {reason[:CUT]}..."]
+    assert tg.last_error == f"{reason[:CUT]}..."
+
+
+@pytest.mark.parametrize('status_code, calls, expected, line', [
+    (200, 1, False, f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}the answer is longer than 1,048,576 bytes: xx"),
+    (400, 1, False, "|WARNING| Telegram rejected 'sendMessage': HTTP 400: the answer is longer than 1,048,576 bytes: xx"),
+    (502, 2, True, "|WARNING| Attempt 1/10 to send 'sendMessage' failed: HTTP 502: the answer is longer than 1,048,576 "
+                   "bytes: xx"),
+])
+def test_body_without_an_end_is_read_up_to_the_size_limit_only(
+        make_requests, fake_post, capsys, status_code, calls, expected, line
+):
+    answer = StreamedAnswer(status_code, iter(lambda: b'x' * ANSWER_BLOCK, None))
+    post = fake_post(answer, response(200))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is expected
+
+    assert len(post.calls) == calls
+    assert answer.handed == MAX_ANSWER // ANSWER_BLOCK + 1  # the block that passes the limit is the last one
+    assert answer.closes == 1
+    lines = output_lines(capsys)
+    assert len(lines) == 1 and lines[0].startswith(line), lines
+
+
+def test_read_content_returns_what_passed_the_size_limit(make_requests):
+    answer = StreamedAnswer(200, iter(lambda: b'x' * 1000, None))
+
+    content, problem = make_requests()._read_content(answer, deadline=2000)
+
+    assert problem is None
+    assert MAX_ANSWER < len(content) <= MAX_ANSWER + 1000
+    assert answer.closes == 1
+
+
+# The time of the answer: the body is read no longer than max_send_time
+
+@pytest.mark.parametrize('status_code, expected, lines', [
+    pytest.param(200, True, [], id='200'),
+    pytest.param(400, False, [f"|WARNING| Telegram rejected 'sendMessage': HTTP 400: {NOT_READ_IN_TIME}"], id='400'),
+    pytest.param(502, False, [
+        f"|WARNING| Attempt 1/10 to send 'sendMessage' failed: HTTP 502: {NOT_READ_IN_TIME}",
+        f"|WARNING| Telegram send failed after 1 attempts / 50 s: HTTP 502: {NOT_READ_IN_TIME}",
+    ], id='502'),
+])
+def test_body_that_drips_past_max_send_time_is_not_waited_for(
+        make_requests, fake_post, clock, capsys, status_code, expected, lines
+):
+    """
+    One byte every 10 s, well within the read timeout: only the time limit of post() can stop this reading.
+    The bytes come at 10, 20, 30 and 40 s. At 40 s the limit of 35 s has passed: one more read is made,
+    and as it brings a byte at 50 s and not the end of the body, the reading stops.
+    """
+    answer = StreamedAnswer(status_code, iter(lambda: b' ', None), clock, seconds=10)
+    post = fake_post(answer, response(200))
+    start = clock.now
+    tg = make_requests(max_send_time=35)
+
+    assert tg.post('sendMessage', data=MESSAGE) is expected
+
+    assert len(post.calls) == 1
+    assert clock.now - start == 50
+    assert answer.handed == 5
+    assert answer.closes == 1
+    assert clock.sleeps == []
+    assert output_lines(capsys) == lines
+    assert tg.last_error == (None if status_code == 200 else f"HTTP {status_code}: {NOT_READ_IN_TIME}")
+
+
+@pytest.mark.parametrize('text, expected', [('{"ok": true}', True), (BLOCKED_PAGE, False)])
+@pytest.mark.parametrize('blocks', [1, 2])
+def test_answer_that_has_arrived_when_the_time_is_over_is_judged_by_its_body(
+        make_requests, fake_post, clock, text, expected, blocks
+):
+    """
+    The last block of the body comes at 40 s, after the limit of 35 s. The one read that is made after
+    the limit finds the end of the body: the answer is whole and is not thrown away.
+    """
+    body = text.encode('utf-8')
+    parts = [body] if blocks == 1 else [body[:5], body[5:]]
+    answer = StreamedAnswer(200, parts, clock, seconds=40 / blocks)
+    post = fake_post(answer)
+
+    assert make_requests(max_send_time=35).post('sendMessage', data=MESSAGE) is expected
+
+    assert len(post.calls) == 1
+    assert answer.ended
+
+
+def test_block_that_comes_after_the_time_is_over_is_not_taken(make_requests, fake_post, clock):
+    """
+    The blocks come at 20, 40 and 60 s with a limit of 35 s: the second one is the last that is taken, so
+    the body has no end and the 200 decides, although the whole body says that the request failed.
+    """
+    answer = StreamedAnswer(200, [b'{"ok":', b' false,', b' "description": "Bad Request"}'], clock, seconds=20)
+    post = fake_post(answer)
+
+    assert make_requests(max_send_time=35).post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 1
+    assert not answer.ended
+
+
+def test_first_block_of_the_answer_is_read_even_when_the_time_is_over(make_requests, fake_post, clock, capsys):
+    """
+    The request took longer than max_send_time, and its answer is there: the reason of the refusal is read.
+    """
+    post = fake_post(error_response(400, 'Bad Request: chat not found'), duration=50)
+
+    assert make_requests(max_send_time=35).post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    assert output_lines(capsys) == ["|WARNING| Telegram rejected 'sendMessage': HTTP 400: Bad Request: chat not found"]
+
+
+def test_read_content_tells_why_the_end_was_not_reached(make_requests, clock):
+    tg = make_requests()
+    deadline = clock.now + 35
+
+    assert tg._read_content(StreamedAnswer(200, [b'ab', b'cd']), deadline) == (b'abcd', None)
+    assert tg._read_content(StreamedAnswer(200, []), deadline) == (b'', None)
+    assert tg._read_content(StreamedAnswer(200, [b'ab', OSError('reset'), b'cd']), deadline) == (b'ab', 'OSError')
+    assert tg._read_content(StreamedAnswer(200, [b'a', b'b', b'c', b'd'], clock, seconds=20), deadline) == (
+        b'ab', 'the time limit has passed'
+    )
+
+
+def test_block_that_comes_at_the_deadline_itself_is_the_last_one_taken(make_requests, clock):
+    """
+    The time is over at the deadline itself, as it is for an upload and for a retry. The second block comes
+    exactly then: it is taken, and the third one is not.
+    """
+    answer = StreamedAnswer(200, [b'a', b'b', b'c'], clock, seconds=10)
+
+    assert make_requests()._read_content(answer, clock.now + 20) == (b'ab', 'the time limit has passed')
+    assert answer.handed == 3 and not answer.ended
+
+
+@pytest.mark.parametrize('status_code, text, expected', [
+    (200, '{"ok": true}', True),
+    (400, '{"ok": false, "description": "Bad Request"}', False),
+])
+def test_answer_that_cannot_be_closed_does_not_escape_post(
+        make_requests, fake_post, monkeypatch, status_code, text, expected
+):
+    """
+    The answer is closed after its body is read. An error of the closing is no reason to lose the answer.
+    """
+    answer = StreamedAnswer(status_code, [text.encode('utf-8')])
+    closes = []
+
+    def _close():
+        closes.append(1)
+        raise OSError(9, 'Bad file descriptor')
+
+    monkeypatch.setattr(answer, 'close', _close)
+    fake_post(answer)
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data=MESSAGE) is expected
+
+    assert closes == [1]
+    assert tg.last_error == (None if expected else 'HTTP 400: Bad Request')
+
+
+def test_read_body_tells_whether_the_end_was_reached(make_requests, clock):
+    tg = make_requests()
+
+    assert tg._read_body(StreamedAnswer(502, [b'{"ok": false, "descr', ConnectionResetError(104, 'reset')]), 2000) == (
+        {'description': 'the body of the answer was not read (ConnectionResetError)'}, False
+    )
+    assert tg._read_body(StreamedAnswer(502, [b'<html>'] * 9, clock, seconds=20), clock.now + 35) == (
+        {'description': NOT_READ_IN_TIME}, False
+    )
+    assert tg._read_body(StreamedAnswer(502, iter(lambda: b'<p>' * 1000, None)), 2000) == (
+        {'description': 'the answer is longer than 1,048,576 bytes: ' + '<p>' * (4 * CUT // 3) + '<p'[:4 * CUT % 3]},
+        True
+    )
+
+
+# The answer of a real request is read from its socket with read1 of urllib3: one read of the socket per block
+
+class RawAnswer:
+    """
+    Stands in for the urllib3 response of an answer taken with stream=True. read1() hands out the next block
+    after `seconds` of the clock, an exception among the blocks is raised in its place, and b'' is the end
+    of the body. The arguments of the reads and the timeouts set on the socket are recorded.
+    A read after the end of the body fails the test: a reading that does not notice the end would never stop.
+    """
+
+    def __init__(self, blocks, clock: FakeClock = None, seconds: float = 0):
+        self.blocks = iter(blocks)
+        self.clock = clock
+        self.seconds = seconds
+        self.reads = []
+        self.timeouts = []
+        self.closes = 0
+        self.ended = False
+        self.connection = SimpleNamespace(sock=SimpleNamespace(settimeout=self.timeouts.append))
+
+    def read1(self, amt=None, decode_content=None):
+        self.reads.append((amt, decode_content))
+        if self.ended:
+            raise AssertionError('the body was read again after its end')
+        if self.clock is not None:
+            self.clock.now += self.seconds
+
+        block = next(self.blocks, b'')
+        if isinstance(block, BaseException):
+            raise block
+        self.ended = not block
+        return block
+
+    def close(self):
+        self.closes += 1
+
+
+def streamed_response(status_code: int, raw: RawAnswer) -> requests.Response:
+    result = requests.Response()
+    result.status_code = status_code
+    result.headers['Content-Type'] = 'application/json'
+    result.encoding = 'utf-8'
+    result.raw = raw
+    return result
+
+
+def test_streamed_answer_is_read_from_its_socket_one_read_per_block(make_requests, fake_post):
+    raw = RawAnswer([b'{"ok":', b' true}'])
+    post = fake_post(streamed_response(200, raw))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 1
+    assert raw.reads == [(ANSWER_BLOCK, True)] * 3  # two blocks and the end of the body
+    assert raw.closes == 1
+
+
+@pytest.mark.parametrize('status_code, line', [
+    (200, f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}{BLOCKED_PAGE}"),
+    (403, f"|WARNING| Telegram rejected 'sendMessage': HTTP 403: {BLOCKED_PAGE}"),
+])
+def test_streamed_answer_that_is_a_page_is_a_failure(make_requests, fake_post, capsys, status_code, line):
+    page = BLOCKED_PAGE.encode('utf-8')
+    raw = RawAnswer([page[:10], page[10:]])
+    fake_post(streamed_response(status_code, raw))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is False
+    assert output_lines(capsys) == [line]
+    assert raw.closes == 1
+
+
+def test_streamed_body_without_an_end_is_read_up_to_the_size_limit_only(make_requests, fake_post, capsys):
+    raw = RawAnswer(iter(lambda: b'x' * ANSWER_BLOCK, None))
+    fake_post(streamed_response(200, raw))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is False
+
+    assert len(raw.reads) == MAX_ANSWER // ANSWER_BLOCK + 1
+    assert raw.closes == 1
+    assert output_lines(capsys)[0].startswith(
+        f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}the answer is longer than 1,048,576 bytes: xxx"
+    )
+
+
+@pytest.mark.parametrize('timeout, expected', [
+    pytest.param((30, 20), [20, 20, 20, 5, 1], id='read timeout'),
+    pytest.param(20, [20, 20, 20, 5, 1], id='one number'),
+    pytest.param((None, 8), [8, 8, 8, 5, 1], id='no connect timeout'),
+    pytest.param((30, None), [None] * 5, id='no read timeout'),
+    pytest.param((30, 3), [3, 3, 3, 3, 1], id='shorter than the time left'),
+])
+def test_timeout_of_the_socket_is_cut_to_the_time_left_before_every_read(
+        make_requests, fake_post, clock, timeout, expected
+):
+    """
+    Every block takes 15 s. With 50 s for the send the reads start with 50, 35, 20 and 5 s left, and the one
+    that is made after the limit gets the least timeout of 1 s. So a body that stops arriving is waited for
+    until the limit and a second, not for a whole read timeout more.
+    """
+    raw = RawAnswer(iter(lambda: b' ', None), clock, seconds=15)
+    post = fake_post(streamed_response(200, raw))
+
+    assert make_requests(timeout=timeout, max_send_time=50).post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 1
+    assert raw.timeouts == expected
+    assert len(raw.reads) == 5
+
+
+def _no_connection(raw):
+    raw.connection = None
+
+
+def _no_socket(raw):
+    raw.connection.sock = None
+
+
+def _no_attribute(raw):
+    del raw.connection
+
+
+def _socket_error(raw):
+    raw.connection.sock.settimeout = failing_print(OSError(9, 'Bad file descriptor'))
+
+
+@pytest.mark.parametrize('break_socket', [_no_connection, _no_socket, _no_attribute, _socket_error])
+def test_answer_is_read_when_its_socket_cannot_be_reached(make_requests, fake_post, break_socket):
+    """
+    urllib3 gives the connection back when the body has been read, and another library may keep it elsewhere:
+    the timeout of the request stays then.
+    """
+    raw = RawAnswer([b'{"ok":', b' true}'])
+    break_socket(raw)
+    fake_post(streamed_response(200, raw))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is True
+    assert len(raw.reads) == 3
+
+
+SOCKET_ERRORS = [
+    pytest.param(lambda: urllib3.exceptions.ProtocolError('Connection broken: IncompleteRead'), id='ProtocolError'),
+    pytest.param(lambda: urllib3.exceptions.ReadTimeoutError(None, None, 'Read timed out.'), id='ReadTimeoutError'),
+    pytest.param(lambda: urllib3.exceptions.DecodeError('failed to decode it'), id='DecodeError'),
+    pytest.param(lambda: urllib3.exceptions.SSLError('decryption failed'), id='SSLError'),
+    pytest.param(lambda: NotImplementedError(), id='NotImplementedError'),
+]
+
+
+@pytest.mark.parametrize('make_error', SOCKET_ERRORS)
+@pytest.mark.parametrize('status_code, calls, expected', [(200, 1, True), (400, 1, False), (502, 2, True)])
+def test_error_of_a_read_from_the_socket_is_handled_by_the_status(
+        make_requests, fake_post, capsys, make_error, status_code, calls, expected
+):
+    error = make_error()
+    raw = RawAnswer([b'{"ok":', error])
+    post = fake_post(streamed_response(status_code, raw), response(200))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is expected
+
+    assert len(post.calls) == calls
+    assert raw.closes == 1
+    lines = output_lines(capsys)
+    if status_code == 200:
+        assert lines == []
+    else:
+        assert len(lines) == 1, lines
+        assert lines[0].endswith(
+            f"HTTP {status_code}: the body of the answer was not read ({type(error).__name__})"
+        ), lines
+
+
+def test_interrupt_while_the_socket_of_the_answer_is_read_reaches_the_caller(make_requests, fake_post):
+    raw = RawAnswer([b'{"ok":', KeyboardInterrupt()])
+    post = fake_post(streamed_response(200, raw))
+
+    with pytest.raises(KeyboardInterrupt):
+        make_requests().post('sendMessage', data=MESSAGE)
+
+    assert len(post.calls) == 1
+    assert raw.closes == 1
+
+
+def test_body_that_requests_has_read_already_is_not_read_from_the_socket(make_requests, fake_post, capsys):
+    """
+    requests reads the body of a redirect itself, before post() gets the answer: the socket has nothing left.
+    """
+    answer = response(302, text='<html>Moved</html>', headers={'Location': '/moved'})
+    answer.raw = RawAnswer([AssertionError('the socket was read')])
+    fake_post(answer)
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is False
+
+    assert answer.raw.reads == []
+    assert output_lines(capsys) == ["|WARNING| Telegram rejected 'sendMessage': HTTP 302: <html>Moved</html>"]
+
+
+# The encoding of the answer
+
+@pytest.mark.parametrize('content, encoding, expected', [
+    pytest.param(b'{"ok": true}', 'utf-8', '{"ok": true}', id='ascii'),
+    pytest.param('Отчёт ✓'.encode('utf-8'), 'utf-8', 'Отчёт ✓', id='utf-8'),
+    pytest.param('Доступ закрыт'.encode('cp1251'), 'windows-1251', 'Доступ закрыт', id='named in the headers'),
+    pytest.param('Отчёт ✓'.encode('utf-8'), None, 'Отчёт ✓', id='not named: utf-8'),
+    pytest.param(b'\xef\xbb\xbf{"ok": true}', None, '{"ok": true}', id='not named: utf-8 with a mark'),
+    pytest.param('{"ok": true}'.encode('utf-16'), None, '{"ok": true}', id='not named: utf-16 with a mark'),
+    pytest.param('{"ok": true}'.encode('utf-16-le'), None, '{"ok": true}', id='not named: utf-16'),
+    pytest.param('{"ok": true}'.encode('utf-32-be'), None, '{"ok": true}', id='not named: utf-32'),
+    pytest.param(b'', None, '', id='empty'),
+    pytest.param(b'caf\xe9 \xff', 'utf-8', 'caf� �', id='bytes that are not utf-8'),
+    pytest.param(b'caf\xe9', None, 'caf�', id='not named and not utf-8'),
+    pytest.param('café'.encode('utf-8'), 'ascii', 'caf��', id='bytes that the named encoding does not take'),
+    pytest.param('Отчёт'.encode('utf-8'), 'no-such-encoding', 'Отчёт', id='unknown encoding'),
+    pytest.param('Отчёт'.encode('utf-8'), 'hex', 'Отчёт', id='not a text encoding'),
+    pytest.param('Отчёт'.encode('utf-8'), 1251, 'Отчёт', id='not a name'),
+    pytest.param(b'\xff.\xff', 'idna', '�.�', id='encoding that refuses the bytes'),
+    pytest.param(
+        'page'.encode('utf-16'), 'ISO-8859-1', '\xff\xfep\x00a\x00g\x00e\x00', id='utf-16 page read as a text page'
+    ),
+])
+def test_decode_of_an_answer(content, encoding, expected):
+    assert TelegramRequests._decode(content, encoding) == expected
+
+
+@pytest.mark.parametrize('encoding', ['utf-16', 'utf-16-le', 'utf-32'])
+def test_json_answer_without_a_named_encoding_is_understood(make_requests, fake_post, encoding):
+    """
+    As requests does it for JSON: the encoding is told from the first bytes, not guessed from the whole body
+    (reading .content, as the guess of requests does, fails the fake).
+    """
+    answer = StreamedAnswer(200, ['{"ok": true, "result": "Отчёт"}'.encode(encoding)])
+    answer.encoding = None
+    del answer.headers['Content-Type']
+    fake_post(answer)
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is True
+
+
+def test_page_in_the_encoding_that_its_headers_name_is_printed(make_requests, fake_post, capsys):
+    answer = StreamedAnswer(403, ['<html>Доступ закрыт</html>'.encode('cp1251')])
+    answer.encoding = 'windows-1251'
+    fake_post(answer)
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is False
+    assert output_lines(capsys) == ["|WARNING| Telegram rejected 'sendMessage': HTTP 403: <html>Доступ закрыт</html>"]
+
+
+# The answer on real sockets
+
+HEAD_200 = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n'
+
+
+def in_parts(*parts, gap: float = 0.05):
+    """
+    A behaviour of RawServer: the answer is sent in parts with a pause between them, so that they arrive
+    as separate reads of the socket. The pause is a real one, of the server thread: time.sleep is the fake
+    of the clock fixture.
+    """
+    def _answer(connection):
+        for part in parts:
+            connection.sendall(part)
+            threading.Event().wait(gap)
+
+    return _answer
+
+
+def stalled(start: bytes):
+    """
+    A behaviour of RawServer: the start of an answer is sent and then nothing, until the client closes
+    the connection (5 s at most).
+    """
+    def _answer(connection):
+        connection.sendall(start)
+        connection.settimeout(5)
+        with contextlib.suppress(OSError):
+            connection.recv(1)
+
+    return _answer
+
+
+@pytest.mark.parametrize('parts, expected', [
+    pytest.param((b'Content-Length: 12\r\n\r\n{"ok":', b' true}'), True, id='ok true'),
+    pytest.param((b'Content-Length: 13\r\n\r\n{"ok":', b' false}'), False, id='ok false'),
+    pytest.param((b'\r\n{"ok":', b' true}'), True, id='no length, ok true'),
+    pytest.param((b'\r\n{"ok":', b' false}'), False, id='no length, ok false'),
+    pytest.param(
+        (b'Transfer-Encoding: chunked\r\n\r\n6\r\n{"ok":\r\n', b'6\r\n true}\r\n', b'0\r\n\r\n'), True,
+        id='chunked, ok true'
+    ),
+    pytest.param(
+        (b'Transfer-Encoding: chunked\r\n\r\n6\r\n{"ok":\r\n', b'7\r\n false}\r\n', b'0\r\n\r\n'), False,
+        id='chunked, ok false'
+    ),
+])
+def test_real_answer_that_arrives_in_parts_is_read_to_its_end(
+        make_requests, real_network, raw_server, capsys, parts, expected
+):
+    """
+    Real requests and urllib3: the first part of the body comes with the headers, the rest a moment later.
+    """
+    server = raw_server(in_parts(HEAD_200 + parts[0], *parts[1:]))
+    tg = make_requests(timeout=(5, 5))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is expected
+
+    assert sent_fields(server) == [MESSAGE]
+    assert output_lines(capsys) == (
+        [] if expected else [f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}{{'ok': False}}"]
+    )
+
+
+@pytest.mark.parametrize('text, expected', [('{"ok":true}', True), (BLOCKED_PAGE, False)])
+def test_real_compressed_answer_is_decoded(make_requests, real_network, raw_server, capsys, text, expected):
+    body = gzip.compress(text.encode('utf-8'))
+    server = raw_server(HEAD_200 + b'Content-Encoding: gzip\r\nContent-Length: %d\r\n\r\n' % len(body) + body)
+    tg = make_requests(timeout=(5, 5))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is expected
+
+    assert sent_fields(server) == [MESSAGE]
+    assert output_lines(capsys) == ([] if expected else [f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}{text}"])
+
+
+@pytest.mark.parametrize('answer', [(200, BLOCKED_PAGE), (200, '{"ok": false, "description": "Unauthorized"}')])
+def test_real_200_without_ok_true_is_a_failure_after_one_request(
+        make_requests, real_network, local_server, capsys, answer
+):
+    server = local_server(answer, (200, '{"ok": true}'))
+    tg = make_requests(timeout=(5, 5))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert len(server.received) == 1
+    shown = BLOCKED_PAGE if answer[1] == BLOCKED_PAGE else 'Unauthorized'
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}{shown}"]
+    assert tg.last_error == f"{NOT_OK}{shown}"
+
+
+def test_real_answer_longer_than_the_size_limit_is_not_read_to_its_end(make_requests, real_network, raw_server, capsys):
+    """
+    Real requests and urllib3: the server wants to send 50 MB. The reading stops after the limit and
+    the connection is closed, so the server cannot send the rest.
+    """
+    size, block = 50 * 10 ** 6, b'x' * 65536
+    sent = []
+
+    def _answer(connection):
+        connection.sendall(HEAD_200 + b'Content-Length: %d\r\n\r\n' % size)
+        for _ in range(size // len(block)):
+            connection.sendall(block)
+            sent.append(len(block))
+
+    server = raw_server(_answer)
+    tg = make_requests(timeout=(5, 5))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    server.close()  # waits for the server thread
+    assert sent_fields(server) == [MESSAGE]
+    assert sum(sent) < size // 2
+    lines = output_lines(capsys)
+    assert len(lines) == 1, lines
+    assert lines[0].startswith(
+        f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}the answer is longer than 1,048,576 bytes: xxxx"
+    ), lines
+
+
+class TickingClock:
+    """
+    A clock that is one second further every time it is looked at: time passes without a real wait.
+    """
+
+    def __init__(self, now: float = 1000.0):
+        self.now = now
+
+    def monotonic(self) -> float:
+        self.now += 1
+        return self.now
+
+
+def test_real_body_that_never_ends_is_stopped_by_max_send_time(
+        make_requests, real_network, raw_server, monkeypatch, capsys
+):
+    """
+    Real requests and urllib3: the body of a 502 has no length and never ends. The clock moves a second with
+    every look at it, so the 40 s of max_send_time are over after a few blocks, long before the size limit.
+    """
+    def _answer(connection):
+        connection.sendall(b'HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\n\r\n')
+        while True:  # until the client closes the connection
+            connection.sendall(b'<p>wait</p>' * 100)
+
+    server = raw_server(_answer)
+    monkeypatch.setattr(tr_module.time, 'monotonic', TickingClock().monotonic)
+    tg = make_requests(timeout=(5, 5), max_send_time=40)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    server.close()
+    assert sent_fields(server) == [MESSAGE]
+    lines = output_lines(capsys)
+    assert len(lines) == 2, lines
+    assert lines[0] == f"|WARNING| Attempt 1/10 to send 'sendMessage' failed: HTTP 502: {NOT_READ_IN_TIME}"
+    assert re.fullmatch(
+        r"\|WARNING\| Telegram send failed after 1 attempts / \d+ s: HTTP 502: " + re.escape(NOT_READ_IN_TIME),
+        lines[1]
+    ), lines
+
+
+@pytest.mark.parametrize('status, expected, requests_made, lines', [
+    pytest.param(b'200 OK', True, 1, [], id='200'),
+    pytest.param(b'502 Bad Gateway', True, 2, [
+        "|WARNING| Attempt 1/10 to send 'sendMessage' failed: HTTP 502: "
+        "the body of the answer was not read (ReadTimeoutError)"
+    ], id='502'),
+])
+def test_real_body_that_stops_arriving_is_left_after_the_read_timeout(
+        make_requests, real_network, raw_server, capsys, status, expected, requests_made, lines
+):
+    """
+    Real requests and urllib3: the headers and the start of the body come, then nothing. The read timeout
+    of 0.2 s ends the wait.
+    """
+    server = raw_server(stalled(CUT_ANSWER % status), OK_ANSWER)
+    tg = make_requests(timeout=(5, 0.2))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is expected
+
+    assert sent_fields(server) == [MESSAGE] * requests_made
+    assert output_lines(capsys) == lines
+
+
+def test_real_socket_of_the_answer_gets_the_time_left_as_its_timeout(
+        make_requests, real_network, raw_server, clock, capsys
+):
+    """
+    Real requests and urllib3: the read timeout is 60 s, but the answer starts when only a moment of
+    max_send_time is left, and then its body stops arriving. The socket waits for the least timeout of 1 s
+    (this test takes that second) and not for the read timeout: the server would close the connection
+    after 5 s, which gives another error.
+    """
+    def _answer(connection):
+        clock.now += 119.9
+        stalled(CUT_ANSWER % b'502 Bad Gateway')(connection)
+
+    server = raw_server(_answer)
+    tg = make_requests(timeout=(5, 60), max_send_time=120)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert sent_fields(server) == [MESSAGE]
+    not_read = 'HTTP 502: the body of the answer was not read (ReadTimeoutError)'
+    assert output_lines(capsys) == [
+        f"|WARNING| Attempt 1/10 to send 'sendMessage' failed: {not_read}",
+        f"|WARNING| Telegram send failed after 1 attempts / 120 s: {not_read}",
+    ]
+
+
+# last_error: the reason of a failed post(), kept for the caller
+
+MAY_BE_DELIVERED = '. Attempts that sent the request in full and got no answer: 2, the message may have been delivered'
+CANNOT_PARSE = "Bad Request: can't parse entities: Can't find end of the entity starting at byte offset 7"
+
+LAST_ERRORS = [
+    pytest.param(lambda: error_response(400, CANNOT_PARSE), {}, f"HTTP 400: {CANNOT_PARSE}", id='400'),
+    pytest.param(
+        lambda: error_response(403, 'Forbidden: bot was blocked by the user'), {},
+        'HTTP 403: Forbidden: bot was blocked by the user', id='403'
+    ),
+    pytest.param(
+        lambda: response(502, text=BAD_GATEWAY_HTML), {'max_request_attempts': 2}, f"HTTP 502: {BAD_GATEWAY_HTML}",
+        id='502 on every attempt'
+    ),
+    pytest.param(
+        lambda: error_response(429, 'Too Many Requests: retry after 1', parameters={'retry_after': 1}),
+        {'max_request_attempts': 1}, 'HTTP 429: Too Many Requests: retry after 1', id='429'
+    ),
+    pytest.param(
+        lambda: not_sent(requests.exceptions.ConnectionError('Connection refused')), {'max_request_attempts': 2},
+        'ConnectionError: Connection refused', id='network error'
+    ),
+    pytest.param(
+        lambda: requests.exceptions.ReadTimeout('Read timed out'), {},
+        f"ReadTimeout: Read timed out{MAY_BE_DELIVERED}", id='lost answers'
+    ),
+    pytest.param(lambda: ValueError('Invalid IPv6 URL'), {}, 'ValueError: Invalid IPv6 URL', id='ValueError'),
+    pytest.param(lambda: response(200, text=BLOCKED_PAGE), {}, f"{NOT_OK}{BLOCKED_PAGE}", id='200 without ok'),
+    pytest.param(
+        lambda: UnreadableAnswer(400, ConnectionResetError(104, 'reset')), {},
+        'HTTP 400: the body of the answer was not read (ConnectionResetError)', id='400 without its body'
+    ),
+]
+
+
+@pytest.mark.parametrize('make_outcome, kwargs, expected', LAST_ERRORS)
+def test_last_error_is_the_reason_of_a_failed_post(make_requests, fake_post, capsys, make_outcome, kwargs, expected):
+    fake_post(make_outcome())
+    tg = make_requests(**kwargs)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert tg.last_error == expected
+    assert output_lines(capsys)[-1].endswith(f": {expected}")  # what the last line says after its start
+
+
+def test_last_error_is_none_after_a_post_that_succeeds(make_requests, fake_post):
+    fake_post(error_response(400, 'Bad Request: chat not found'), response(502, text=BAD_GATEWAY_HTML), response(200))
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert tg.last_error == 'HTTP 400: Bad Request: chat not found'
+
+    assert tg.post('sendMessage', data=MESSAGE) is True  # after a failed attempt
+    assert tg.last_error is None
+
+
+def test_last_error_is_the_one_of_the_last_post(make_requests, fake_post):
+    fake_post(error_response(400, 'Bad Request: chat not found'), error_response(403, 'Forbidden'))
+    tg = make_requests()
+
+    tg.post('sendMessage', data=MESSAGE)
+    tg.post('sendMessage', data=MESSAGE)
+
+    assert tg.last_error == 'HTTP 403: Forbidden'
+
+
+def test_last_error_is_kept_by_the_object_that_made_the_request(make_requests, fake_post):
+    fake_post(error_response(400, 'Bad Request: chat not found'))
+    failed, other = make_requests(), make_requests()
+
+    failed.post('sendMessage', data=MESSAGE)
+
+    assert (failed.last_error, other.last_error) == ('HTTP 400: Bad Request: chat not found', None)
+
+
+def test_last_error_is_one_line(make_requests, fake_post, capsys):
+    page = (
+        '<html>\r\n<head><title>502 Bad Gateway</title></head>\r\n\r\n  <body>\n\t<h1>502</h1>\u2028</body>\r'
+        '</html>\r\n'
+    )
+    fake_post(response(502, text=page))
+    tg = make_requests(max_request_attempts=1)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert tg.last_error == (
+        'HTTP 502: <html> <head><title>502 Bad Gateway</title></head> <body> <h1>502</h1> </body> </html>'
+    )
+    assert '<html>\n<head>' in capsys.readouterr().out  # the line that is printed keeps the page as it is
+
+
+def test_last_error_has_no_secrets(make_requests, fake_post):
+    proxy_url = 'http://proxy-user:Pr0xy-S3cret@10.0.0.1:3128'
+    tg = make_requests(max_request_attempts=1)
+    tg.proxies = {'https': proxy_url}
+    fake_post(not_sent(requests.exceptions.ProxyError(
+        f"Cannot connect to proxy {proxy_url} for url: {tg._get_url('sendMessage')}"
+    )))
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert tg.last_error == (
+        'ProxyError: Cannot connect to proxy http://proxy-user:***@10.0.0.1:3128 for url: '
+        'https://api.telegram.org/bot***/sendMessage'
+    )
+
+
+@pytest.mark.parametrize('make_outcome', [
+    lambda: response(502, text='x' * 5000),
+    lambda: response(400, text='x' * 5000),
+    lambda: response(200, text='x' * 5000),
+    lambda: not_sent(requests.exceptions.ConnectionError('x' * 5000)),
+    lambda: ValueError('x' * 5000),
+], ids=['502', '400', '200', 'network error', 'ValueError'])
+def test_last_error_is_cut_like_the_line(make_requests, fake_post, make_outcome):
+    fake_post(make_outcome())
+    tg = make_requests(max_request_attempts=1)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert len(tg.last_error) == CUT + 3 and tg.last_error.endswith('xxx...')
+
+
+def test_last_error_of_a_body_that_cannot_be_prepared(make_requests, fake_post, capsys):
+    post = fake_post(response(200))
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data={'chat_id': CHAT_ID, 'text': 'report \ud800'}) is False
+
+    assert post.calls == []
+    line = output_lines(capsys)[0]
+    assert line.startswith("|WARNING| Unable to prepare 'sendMessage': UnicodeEncodeError: ")
+    assert tg.last_error == 'the request was not prepared: ' + line.partition("'sendMessage': ")[2]
+
+
+def test_last_error_of_a_proxy_url_that_is_not_valid(make_requests, proxy_env):
+    tg = make_requests()
+    tg.proxies = {'https': CUT_URL}
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert tg.last_error == CUT_PROXY_URL.partition("'sendMessage': ")[2]
+
+
+def test_last_error_of_an_upload_stopped_by_the_time_limit(make_requests, fake_post, clock):
+    fake_post(uploading(clock, 10))
+    tg = make_requests(max_send_time=35)
+
+    assert tg.post('sendMessage', data={'chat_id': CHAT_ID, 'text': 'x' * 100000}) is False
+    assert tg.last_error.startswith(
+        'the upload was stopped by the time limit (max_send_time is 35 s) at 65,536 of '
+    )
+
+
+def test_last_error_when_no_attempt_was_made(make_requests, fake_post):
+    fake_post(response(200))
+    tg = make_requests()
+    tg.max_send_time = 0
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert tg.last_error == 'no attempts were made'
+
+
+# The address of the Bot API server
+
+def test_api_host_is_the_last_parameter_of_the_constructor():
+    assert list(inspect.signature(TelegramRequests.__init__).parameters) == [
+        'self', 'token', 'chat_id', 'proxy', 'proxy_file', 'max_request_attempts', 'interval', 'timeout',
+        'max_send_time', 'unconfirmed_retries', 'api_host'
+    ]
+    assert inspect.signature(TelegramRequests.__init__).parameters['api_host'].default is None
+
+
+@pytest.mark.parametrize('api_host, expected', [
+    (None, 'https://api.telegram.org'),
+    ('', 'https://api.telegram.org'),
+    ('http://127.0.0.1:8081', 'http://127.0.0.1:8081'),
+    ('http://127.0.0.1:8081/', 'http://127.0.0.1:8081'),
+    ('https://bot-api.example/prefix/', 'https://bot-api.example/prefix'),
+])
+def test_api_host_is_where_the_requests_go(make_requests, fake_post, api_host, expected):
+    post = fake_post(response(200))
+    tg = make_requests(api_host=api_host)
+
+    assert tg.tg_host == expected
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert post.calls[0][0] == f"{expected}/bot{TOKEN}/sendMessage"
+
+
+def test_api_host_of_the_config_is_read_when_the_object_is_created(make_requests, fake_post, monkeypatch):
+    """
+    Not when the module is imported: Config.API_HOST may be set by the script that uses the package.
+    """
+    post = fake_post(response(200))
+    monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:8081/')
+    tg = make_requests()
+    monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:9999')
+
+    assert tg.tg_host == 'http://127.0.0.1:8081'
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert post.calls[0][0] == f"http://127.0.0.1:8081/bot{TOKEN}/sendMessage"
+
+
+def test_api_host_argument_and_class_override_come_before_the_config(make_requests, monkeypatch):
+    assert TelegramRequests._API_HOST is None
+
+    monkeypatch.setattr(Config, 'API_HOST', 'http://config.example')
+    monkeypatch.setattr(TelegramRequests, '_API_HOST', 'http://override.example/')
+
+    assert make_requests().tg_host == 'http://override.example'
+    assert make_requests(api_host='http://argument.example').tg_host == 'http://argument.example'
+
+
+def test_class_override_of_the_api_host_is_read_when_the_object_is_created(make_requests, monkeypatch):
+    monkeypatch.setattr(TelegramRequests, '_API_HOST', 'http://first.example')
+    tg = make_requests()
+    monkeypatch.setattr(TelegramRequests, '_API_HOST', 'http://second.example')
+
+    assert (tg.tg_host, make_requests().tg_host) == ('http://first.example', 'http://second.example')
+
+
+def test_timeouts_of_the_config_are_read_when_the_object_is_created(make_requests, fake_post, monkeypatch):
+    post = fake_post(response(200))
+    monkeypatch.setattr(Config, 'REQUEST_TIMEOUT', (11, 22))
+    monkeypatch.setattr(Config, 'MAX_SEND_TIME', 333)
+
+    tg = make_requests()
+
+    assert (tg.timeout, tg.max_send_time) == ((11, 22), 333)
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert post.calls[0][1]['timeout'] == (11, 22)
+
+
+def test_request_reaches_the_local_server_given_as_api_host(make_requests, real_network, local_server):
+    server = local_server((200, '{"ok": true, "result": {}}'))
+    tg = make_requests(timeout=(5, 5), api_host=f"http://127.0.0.1:{server.port}/")
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert [(received.method, received.path) for received in server.received] == [('POST', f"/bot{TOKEN}/sendMessage")]
+
+
+def test_docstring_of_timeout_tells_about_ctrl_c_on_windows():
+    text = ' '.join(TelegramRequests.__doc__.split())
+
+    assert (
+        'On Windows Ctrl+C during a request takes effect when the current socket wait ends, at most the timeout '
+        'later; Ctrl+Break stops the process at once.'
+    ) in text
+
+
+# The proxy is asked for again by post() while the object has none
+
+PROXIES = {'http': 'http://10.0.0.1:3128', 'https': 'http://10.0.0.1:3128'}
+
+
+class ProxySource:
+    """
+    Stands in for TelegramRequests._get_proxies: records its arguments and returns the results in turn,
+    the last one repeats. A result that is an exception is raised. A call takes `duration` seconds of the clock.
+    """
+
+    def __init__(self, clock: FakeClock, results: tuple, duration: float):
+        self.clock = clock
+        self.results = results
+        self.duration = duration
+        self.calls = []
+
+    def __call__(self, proxy=None, proxy_file=None):
+        self.calls.append((proxy, proxy_file))
+        self.clock.now += self.duration
+        result = self.results[min(len(self.calls), len(self.results)) - 1]
+
+        if isinstance(result, BaseException):
+            raise result
+
+        return dict(result)
+
+
+@pytest.fixture
+def proxy_source(monkeypatch, clock):
+    def _install(*results, duration=0):
+        source = ProxySource(clock, results, duration)
+        monkeypatch.setattr(TelegramRequests, '_get_proxies', staticmethod(source))
+        return source
+
+    return _install
+
+
+def test_proxy_and_proxy_file_are_kept_for_the_recheck(make_requests, proxy_source):
+    source = proxy_source({})
+    proxy = Proxy('user', 'secret', '10.0.0.1', 3128)
+
+    tg = make_requests(proxy=proxy, proxy_file='proxy.json')
+
+    assert tg._proxy_source == (proxy, 'proxy.json')
+    assert make_requests()._proxy_source == (None, None)
+    assert source.calls == [(proxy, 'proxy.json'), (None, None)]
+
+
+def test_post_takes_the_proxy_that_did_not_answer_when_the_object_was_created(
+        make_requests, fake_post, proxy_source, capsys
+):
+    source = proxy_source({}, PROXIES)
+    post = fake_post(response(200))
+    proxy = Proxy('user', 'secret', '10.0.0.1', 3128)
+    tg = make_requests(proxy=proxy)
+    assert tg.proxies == {}
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert source.calls == [(proxy, None)] * 2
+    assert tg.proxies == PROXIES
+    assert post.calls[0][1]['proxies'] == PROXIES
+    assert output_lines(capsys) == ['|INFO| The message to Telegram will be sent via proxy']
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert source.calls == [(proxy, None)] * 2  # it has a proxy now: nothing is asked
+    assert post.calls[1][1]['proxies'] == PROXIES
+
+
+def test_post_without_a_proxy_asks_for_it_once_per_post(make_requests, fake_post, proxy_source, capsys):
+    source = proxy_source({})
+    post = fake_post(not_sent(requests.exceptions.ConnectionError('Connection refused')))
+    tg = make_requests(proxy_file='proxy.json', max_request_attempts=3)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert source.calls == [(None, 'proxy.json')] * 3  # the constructor and two calls of post(), not six attempts
+    assert [kwargs['proxies'] for _, kwargs in post.calls] == [{}] * 6
+    assert '|INFO| The message to Telegram will be sent via proxy' not in output_lines(capsys)
+
+
+def test_post_with_a_proxy_does_not_ask_for_it_again(make_requests, fake_post, proxy_source):
+    source = proxy_source(PROXIES, {})
+    post = fake_post(response(200))
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert len(source.calls) == 1
+    assert post.calls[0][1]['proxies'] == PROXIES
+
+
+@pytest.mark.parametrize('result', [None, '', 0])
+def test_recheck_without_a_proxy_keeps_the_proxies_as_they_are(make_requests, fake_post, proxy_source, result):
+    proxy_source({})
+    post = fake_post(response(200))
+    tg = make_requests()
+    tg.proxies = result
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert tg.proxies is result
+    assert post.calls[0][1]['proxies'] is result
+
+
+@pytest.mark.parametrize('error', [OSError('the file cannot be read'), RuntimeError('boom'), ValueError('bad json')])
+def test_error_of_the_proxy_recheck_does_not_escape_post(make_requests, fake_post, proxy_source, capsys, error):
+    source = proxy_source({}, error)
+    post = fake_post(response(200))
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert len(source.calls) == 2
+    assert post.calls[0][1]['proxies'] == {}
+    assert output_lines(capsys) == []
+
+
+def test_interrupt_during_the_proxy_recheck_reaches_the_caller(make_requests, fake_post, proxy_source):
+    proxy_source({}, KeyboardInterrupt())
+    post = fake_post(response(200))
+    tg = make_requests()
+
+    with pytest.raises(KeyboardInterrupt):
+        tg.post('sendMessage', data=MESSAGE)
+
+    assert post.calls == []
+
+
+def test_time_of_the_proxy_recheck_is_a_part_of_max_send_time(make_requests, fake_post, proxy_source, clock):
+    """
+    The check of a proxy may wait for Config.PROXY_CHECK_TIMEOUT: the time limit of the post() starts before it.
+    """
+    def connect_timeout(url, kwargs):
+        clock.now += kwargs['timeout'][0]  # the connect takes all of its timeout
+        return requests.exceptions.ConnectTimeout('Connection timed out')
+
+    proxy_source({}, duration=20)
+    post = fake_post(connect_timeout)
+    tg = make_requests(max_request_attempts=10, interval=5, max_send_time=100, timeout=(30, 180))
+    start = clock.now
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert [kwargs['timeout'] for _, kwargs in post.calls] == [(30, 80), (30, 45), (10, 10)]
+    assert clock.now - start == 100
+
+
+def test_proxy_recheck_that_takes_all_the_time_leaves_no_attempt(make_requests, fake_post, proxy_source, capsys):
+    proxy_source({}, duration=150)
+    post = fake_post(response(200))
+    tg = make_requests(max_send_time=100)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert post.calls == []
+    assert output_lines(capsys) == ['|WARNING| Telegram send failed after 0 attempts / 150 s: no attempts were made']
+
+
+@pytest.mark.parametrize('case', ['no token', 'no chat id', 'body'])
+def test_proxy_is_not_asked_for_when_nothing_can_be_sent(make_requests, fake_post, proxy_source, case):
+    source = proxy_source({})
+    post = fake_post(response(200))
+    tg = make_requests()
+    data = MESSAGE
+
+    if case == 'body':
+        data = {'chat_id': CHAT_ID, 'text': '\ud800'}
+    else:
+        setup_print_case(tg, case)
+
+    assert tg.post('sendMessage', data=data) is False
+
+    assert post.calls == []
+    assert len(source.calls) == 1  # the constructor
+
+
+def test_proxy_of_the_recheck_is_checked_like_any_other(make_requests, proxy_source, proxy_env, capsys):
+    """
+    The url of the proxy that post() has just got goes through the same check as one the object had before.
+    """
+    proxy_source({}, {'https': CUT_URL})
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert output_lines(capsys) == [CUT_PROXY_URL]
+
+
+def test_proxy_of_the_recheck_without_a_host_is_not_given_to_requests(make_requests, proxy_source, proxy_env, capsys):
+    proxy_source({}, {'https': NO_HOST_URL})
+    tg = make_requests()
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert output_lines(capsys) == [NO_HOST_PROXY_URL]
+
+
+# The token in the log of urllib3
+
+URLLIB3_LOGGER = 'urllib3.connectionpool'
+REQUEST_RECORD = '%s://%s:%s "%s %s %s" %s %s'  # The record urllib3 writes for every request
+
+
+class Records(logging.Handler):
+    """
+    Keeps the records that reach it and their texts.
+    """
+
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.records = []
+        self.texts = []
+
+    def emit(self, record):
+        self.records.append(record)
+        self.texts.append(logging.Formatter('%(name)s: %(message)s').format(record))
+
+
+@pytest.fixture
+def urllib3_log():
+    """
+    Turns DEBUG on for urllib3, as a script with logging.basicConfig(level=logging.DEBUG) does.
+
+    :return: (records that the root logger got, records that a handler of the urllib3 logger got)
+    """
+    logger = logging.getLogger(URLLIB3_LOGGER)
+    root = logging.getLogger()
+    level = logger.level
+    handlers = Records(), Records()
+    logger.setLevel(logging.DEBUG)
+    root.addHandler(handlers[0])
+    logger.addHandler(handlers[1])
+
+    yield handlers
+
+    root.removeHandler(handlers[0])
+    logger.removeHandler(handlers[1])
+    logger.setLevel(level)
+
+
+def log_record(message: str, *args) -> logging.LogRecord:
+    return logging.LogRecord(URLLIB3_LOGGER, logging.DEBUG, __file__, 1, message, args, None)
+
+
+def token_filters() -> list:
+    return [item for item in logging.getLogger(URLLIB3_LOGGER).filters if isinstance(item, tr_module._TokenFilter)]
+
+
+@pytest.mark.parametrize('token, path', [
+    pytest.param(TOKEN, '/bot***/sendMessage', id='usual token'),
+    pytest.param('123456789:TEST secret-VALUE', '/bot***/sendMessage', id='token that is percent-encoded in the path'),
+])
+def test_token_is_masked_in_the_debug_log_of_urllib3(
+        make_requests, real_network, local_server, urllib3_log, token, path
+):
+    """
+    Real requests and urllib3: every request is logged at DEBUG level with its path, which has the token.
+    """
+    server = local_server((200, '{"ok": true}'))
+    tg = make_requests(token=token, timeout=(5, 5), api_host=f"http://127.0.0.1:{server.port}")
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert len(server.received) == 1
+    for handler in urllib3_log:
+        assert f'{URLLIB3_LOGGER}: http://127.0.0.1:{server.port} "POST {path} HTTP/1.1" 200 12' in handler.texts
+        for form in (token, quote(token, safe=''), requests.utils.requote_uri(token), token.partition(':')[2]):
+            assert not any(form in text for text in handler.texts), handler.texts
+
+
+def test_filter_masks_the_token_as_it_is_and_percent_encoded(make_requests):
+    make_requests()
+    plain = log_record(REQUEST_RECORD, 'https', 'api.telegram.org', 443, 'POST', f"/bot{TOKEN}/sendMessage", 'HTTP/1.1', 200, 12)
+    quoted = log_record('Retrying (%r) after connection broken by %r: %s', 3, 'error', f"/bot{quote(TOKEN, safe='')}/getMe")
+
+    assert tr_module._TOKEN_FILTER.filter(plain) is True
+    assert tr_module._TOKEN_FILTER.filter(quoted) is True
+
+    assert plain.getMessage() == 'https://api.telegram.org:443 "POST /bot***/sendMessage HTTP/1.1" 200 12'
+    assert quoted.getMessage() == "Retrying (3) after connection broken by 'error': /bot***/getMe"
+    assert (plain.args, quoted.args) == ((), ())
+
+
+@pytest.mark.parametrize('message, args', [
+    pytest.param(REQUEST_RECORD, ('https', 'example.org', 443, 'GET', '/bots/list', 'HTTP/1.1', 200, 5), id='other host'),
+    pytest.param(
+        REQUEST_RECORD, ('https', 'api.telegram.org', 443, 'POST', '/bot987654321:OTHER-token/getMe', 'HTTP/1.1', 200, 5),
+        id='token of another program'
+    ),
+    pytest.param('Starting new HTTPS connection (%d): %s:%s', (1, 'api.telegram.org', 443), id='connection'),
+    pytest.param('Resetting dropped connection: %s', ('api.telegram.org',), id='one argument'),
+    pytest.param('%(host)s is %(state)s', ({'host': 'api.telegram.org', 'state': 'down'},), id='dict of arguments'),
+    pytest.param('no arguments at all', (), id='no arguments'),
+])
+def test_filter_leaves_a_record_without_the_token_as_it_is(make_requests, message, args):
+    make_requests()
+    record = log_record(message, *args)
+    before = (record.msg, record.args, record.getMessage())
+
+    assert tr_module._TOKEN_FILTER.filter(record) is True
+
+    assert record.msg is before[0] and record.args is before[1]
+    assert record.getMessage() == before[2]
+
+
+class UnprintableText:
+    def __str__(self):
+        raise RuntimeError('this object cannot be printed')
+
+
+@pytest.mark.parametrize('message, args', [
+    pytest.param('%d requests to %s', ('many',), id='arguments that do not fit'),
+    pytest.param(UnprintableText(), (), id='message that cannot be printed'),
+    pytest.param('%s', (UnprintableText(),), id='argument that cannot be printed'),
+    pytest.param(None, None, id='nothing'),
+])
+def test_filter_never_raises(make_requests, message, args):
+    make_requests()
+    record = logging.LogRecord(URLLIB3_LOGGER, logging.DEBUG, __file__, 1, message, args, None)
+
+    assert tr_module._TOKEN_FILTER.filter(record) is True
+    assert record.msg is message and record.args is args
+
+
+def test_one_filter_serves_every_object_of_the_process(make_requests):
+    assert token_filters() == []  # the conftest takes it off between the tests
+
+    first = make_requests()
+    make_requests(token='987654321:OTHER-token_secret')
+    make_requests(token=TOKEN)
+
+    assert token_filters() == [tr_module._TOKEN_FILTER]
+    record = log_record('%s and %s', f"/bot{TOKEN}/getMe", '/bot987654321:OTHER-token_secret/getMe')
+    tr_module._TOKEN_FILTER.filter(record)
+    assert record.getMessage() == '/bot***/getMe and /bot***/getMe'
+    assert first.auth.token == TOKEN
+
+
+def test_token_set_after_the_object_was_created_is_masked_from_its_first_post(make_requests, fake_post):
+    fake_post(response(200))
+    tg = make_requests()
+    tg.auth.token = '555555555:LATER-token_secret'
+    record = log_record('POST %s', '/bot555555555:LATER-token_secret/sendMessage')
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    tr_module._TOKEN_FILTER.filter(record)
+    assert record.getMessage() == 'POST /bot***/sendMessage'
+
+
+def test_token_that_was_not_given_as_an_argument_is_masked_from_the_creation_of_the_object(monkeypatch):
+    """
+    The filter gets the token that the object sends with, wherever it was taken from: here it is the one of
+    the environment. Nothing is posted, so only the constructor can have added it.
+    """
+    monkeypatch.setattr(tr_module.Auth, '_read', lambda self, file_path: None)  # no file of any home is looked at
+    monkeypatch.setenv('TELEGRAM_TOKEN', '777777777:ENV-token_secret')
+    tg = TelegramRequests(chat_id=CHAT_ID)
+    record = log_record('POST %s', '/bot777777777:ENV-token_secret/sendMessage')
+    assert tg.auth.token == '777777777:ENV-token_secret'
+
+    tr_module._TOKEN_FILTER.filter(record)
+
+    assert token_filters() == [tr_module._TOKEN_FILTER]
+    assert record.getMessage() == 'POST /bot***/sendMessage'
+
+
+def test_object_without_a_token_adds_nothing_to_the_filter(fake_post):
+    post = fake_post(response(200))
+    tg = TelegramRequests(chat_id=CHAT_ID)
+    assert tg.auth.token is None
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert post.calls == []
+    assert token_filters() == []
+    assert tr_module._TOKEN_FILTER._masks == ()
+
+
+def test_short_token_is_masked_only_in_the_path(make_requests):
+    """
+    A token like '443' is no real one, but masking it everywhere would rewrite the records of other requests.
+    """
+    make_requests(token='443')
+    connection = log_record('Starting new HTTPS connection (%d): %s:%s', 1, 'api.telegram.org', 443)
+    request = log_record(REQUEST_RECORD, 'https', 'api.telegram.org', 443, 'POST', '/bot443/sendMessage', 'HTTP/1.1', 200, 12)
+
+    tr_module._TOKEN_FILTER.filter(connection)
+    tr_module._TOKEN_FILTER.filter(request)
+
+    assert connection.getMessage() == 'Starting new HTTPS connection (1): api.telegram.org:443'
+    assert request.getMessage() == 'https://api.telegram.org:443 "POST /bot***/sendMessage HTTP/1.1" 200 12'
+
+
+@pytest.mark.parametrize('token', ['123456:AAF\ud800secret-part', 12345678901234, '%zz%41-token-with-percents'])
+def test_filter_takes_any_token(make_requests, token):
+    make_requests(token=token)
+    record = log_record('POST %s', f"/bot{token}/getMe")
+
+    assert tr_module._TOKEN_FILTER.filter(record) is True
+    assert record.getMessage() == 'POST /bot***/getMe'
+
+
+def test_filter_masks_the_percent_encoded_form_of_a_token_with_a_lone_surrogate(make_requests):
+    token = '123456:AAF\ud800secret-part'
+    make_requests(token=token)
+    record = log_record('POST %s', f"/bot{quote(token, safe='', errors='surrogatepass')}/getMe")
+
+    tr_module._TOKEN_FILTER.filter(record)
+
+    assert record.getMessage() == 'POST /bot***/getMe'
+
+
+@pytest.mark.parametrize('tokens', [
+    ('123456789:SHORT-secret', '123456789:SHORT-secret-with-a-LONG-tail'),
+    ('123456789:SHORT-secret-with-a-LONG-tail', '123456789:SHORT-secret'),
+], ids=['the shorter token first', 'the longer token first'])
+def test_token_that_starts_with_another_token_is_masked_as_a_whole(make_requests, tokens):
+    """
+    The longest text is looked for first: masking the shorter token inside the longer one would leave
+    the tail of the longer token in the record.
+    """
+    for token in tokens:
+        make_requests(token=token)
+    record = log_record('%s and %s', '/bot123456789:SHORT-secret-with-a-LONG-tail/getMe', '/bot123456789:SHORT-secret/getMe')
+
+    tr_module._TOKEN_FILTER.filter(record)
+
+    assert record.getMessage() == '/bot***/getMe and /bot***/getMe'
+
+
+def test_token_that_the_filter_cannot_take_does_not_stop_the_creation_of_the_object():
+    """
+    The filter gets the token when an object is created. A token that cannot be turned into a text is
+    left out, and the error stays in the filter.
+    """
+    tg = TelegramRequests(token=UnprintableText(), chat_id=CHAT_ID)
+
+    assert isinstance(tg.auth.token, UnprintableText)
+    assert tr_module._TOKEN_FILTER._masks == ()
+
+
+def test_clear_forgets_the_tokens_and_takes_the_filter_off_the_logger(make_requests):
+    make_requests()
+    record = log_record('POST %s', f"/bot{TOKEN}/getMe")
+
+    tr_module._TOKEN_FILTER.clear()
+    tr_module._TOKEN_FILTER.filter(record)
+
+    assert token_filters() == []
+    assert record.getMessage() == f"POST /bot{TOKEN}/getMe"
+
+    make_requests()  # the next object puts it back
+
+    assert token_filters() == [tr_module._TOKEN_FILTER]
+
+
+def test_filter_taken_off_the_logger_is_put_back_for_a_token_it_knows(make_requests, fake_post):
+    """
+    A program that sets up its logging anew may take the filters off a logger. The filter still knows
+    the token then, and the next object and the next post() must put it back on the logger.
+    """
+    fake_post(response(200))
+    logger = logging.getLogger(URLLIB3_LOGGER)
+    tg = make_requests()
+
+    logger.removeFilter(tr_module._TOKEN_FILTER)
+    assert token_filters() == []
+    make_requests()
+
+    assert token_filters() == [tr_module._TOKEN_FILTER]
+
+    logger.removeFilter(tr_module._TOKEN_FILTER)
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert token_filters() == [tr_module._TOKEN_FILTER]
+    record = log_record('POST %s', f"/bot{TOKEN}/sendMessage")
+    tr_module._TOKEN_FILTER.filter(record)
+    assert record.getMessage() == 'POST /bot***/sendMessage'
+
+
+def test_records_of_other_loggers_are_not_filtered(make_requests, urllib3_log):
+    make_requests()
+
+    logging.getLogger('myapp').warning('token %s', TOKEN)
+
+    assert urllib3_log[0].texts == [f"myapp: token {TOKEN}"]
+
+
+# A proxy url holds the login and the password percent-encoded: the password is masked in both forms
+
+RAW_PASSWORDS = ['p#ss/w0rd?x', 'Пароль-2024', 'pass word', 'Pr0xy[S3cret]', 'a%41b%2Fc-long', 'S3cr3t+&=x', 'S3cr3t:p@ss']
+
+
+@pytest.mark.parametrize('where', ['instance', 'environment'])
+@pytest.mark.parametrize('password', RAW_PASSWORDS)
+def test_unquoted_password_of_a_proxy_url_is_masked(make_requests, proxy_env, password, where):
+    urls = Proxy('proxy user', password, '10.0.0.1', 3128).urls
+    encoded = quote(password, safe='')
+    assert f":{encoded}@" in urls['https'] and encoded != password
+    tg = make_requests()
+
+    if where == 'instance':
+        tg.proxies = urls
+    else:
+        proxy_env(HTTPS_PROXY=urls['https'])
+
+    hidden = tg._hide_secrets(
+        f"407 for proxy user:{password}@10.0.0.1 or proxy%20user:{encoded}@10.0.0.1; the password {password} "
+        f"({encoded}) is wrong"
+    )
+
+    assert hidden == '407 for proxy user:***@10.0.0.1 or proxy%20user:***@10.0.0.1; the password *** (***) is wrong'
+
+
+def test_short_unquoted_password_is_masked_by_its_place_only(make_requests):
+    tg = make_requests()
+    tg.proxies = Proxy('user', 'p#1', '10.0.0.1', 3128).urls
+
+    assert tg._hide_secrets('auth user:p#1@10.0.0.1 failed; p#1 and p%231 are short words') == (
+        'auth user:***@10.0.0.1 failed; p#1 and p%231 are short words'
+    )
+
+
+def test_short_unquoted_password_is_masked_after_the_unquoted_login(make_requests):
+    """
+    The login is percent-encoded in the proxy url too. A text that has both as they were given has no url
+    that the pattern for 'scheme://login:password@' would find: the login has a space.
+    """
+    tg = make_requests()
+    tg.proxies = Proxy('proxy user', 'p#1', '10.0.0.1', 3128).urls
+    assert tg.proxies['https'] == 'http://proxy%20user:p%231@10.0.0.1:3128'
+
+    assert tg._hide_secrets('407 for http://proxy user:p#1@10.0.0.1:3128') == '407 for http://proxy user:***@10.0.0.1:3128'
+
+
+def test_unquoted_password_that_is_a_part_of_the_api_host_is_not_masked_on_its_own(make_requests):
+    tg = make_requests(api_host='https://bot-api.example.org')
+    tg.proxies = {'https': 'http://user:bot%2Dapi.example@10.0.0.1:3128'}
+
+    assert tg._hide_secrets('cannot reach bot-api.example.org as user:bot-api.example@10.0.0.1') == (
+        'cannot reach bot-api.example.org as user:***@10.0.0.1'
+    )
+
+
+@pytest.mark.parametrize('proxy_url, text, expected', [
+    pytest.param(
+        'http://user:%FF%FE-secret-word@10.0.0.1:3128', 'password %FF%FE-secret-word is wrong',
+        'password *** is wrong', id='bytes that are not utf-8'
+    ),
+    pytest.param(
+        'http://user:100%-secret-word@10.0.0.1:3128', 'password 100%-secret-word is wrong',
+        'password *** is wrong', id='a percent sign that encodes nothing'
+    ),
+    pytest.param(
+        Proxy('user', 'pass\ud800word-long', '10.0.0.1', 3128).urls['https'], 'password pass\ud800word-long is wrong',
+        'password *** is wrong', id='lone surrogate'
+    ),
+])
+def test_password_that_cannot_be_unquoted_cleanly_does_not_hide_the_text(make_requests, proxy_url, text, expected):
+    tg = make_requests()
+    tg.proxies = {'https': proxy_url}
+
+    assert tg._hide_secrets(text) == expected
+    assert tg._hide_secrets('plain text') == 'plain text'
+
+
+@pytest.mark.parametrize('proxy_url', [
+    pytest.param('http://env-user:Zx9-S3cret-Pw@127.0.0.1:{port}', id='closed port'),
+    pytest.param('http://env-user:Zx9%23S3cret%2FPw@127.0.0.1:{port}', id='closed port, encoded password'),
+    pytest.param('http://env-user:Zx9-S3cret-Pw@127.0.0.1:99999', id='port out of range'),
+    pytest.param('http://env-user:Zx9%23S3cret%2FPw@127.0.0.1:99999', id='port out of range, encoded password'),
+    pytest.param('http://env-user:Zx9-S3cret-Pw@127.0.0.1:abc', id='port that is not a number'),
+    pytest.param('http://env-user:Zx9-S3cret-Pw@[::1', id='broken address'),
+    pytest.param('env-user:Zx9-S3cret-Pw@127.0.0.1:{port}', id='no scheme'),
+    pytest.param('ftp://env-user:Zx9-S3cret-Pw@127.0.0.1:{port}', id='scheme that is not a proxy'),
+    pytest.param('http://env-user:Zx9:S3cret@Pw@127.0.0.1:99999', id='colon and @ in the password'),
+    pytest.param('http://env-user:Zx9-S3cret-Pw@', id='no host'),
+    pytest.param('http://env-user:Zx9-S3cret-Pw@:{port}', id='no host, a port'),
+    pytest.param('http://env-user:Zx9%23S3cret%2FPw@', id='no host, encoded password'),
+    pytest.param('http://:Zx9-S3cret-Pw@127.0.0.1:{port}', id='no login'),
+])
+@pytest.mark.parametrize('scheme', ['http', 'https'])
+def test_password_of_a_proxy_from_the_environment_is_in_no_line_of_post(
+        make_requests, real_network, proxy_env, capsys, scheme, proxy_url
+):
+    """
+    Real requests and urllib3, with the proxy of HTTP_PROXY and HTTPS_PROXY on 127.0.0.1: whatever is wrong
+    with the proxy or its url, no line and no last_error has the password, as it is or percent-encoded.
+    """
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(('127.0.0.1', 0))
+    port = listener.getsockname()[1]
+    listener.close()
+    proxy_url = proxy_url.format(port=port)
+    proxy_env(HTTP_PROXY=proxy_url, HTTPS_PROXY=proxy_url)
+    tg = make_requests(max_request_attempts=1, timeout=(0.3, 0.3), api_host=f"{scheme}://127.0.0.1:{port}")
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    printed = capsys.readouterr().out + tg.last_error
+    assert '|WARNING| ' in printed
+    for secret in ('Zx9-S3cret-Pw', 'Zx9%23S3cret%2FPw', 'Zx9#S3cret/Pw', 'Zx9:S3cret@Pw', 'S3cret'):
+        assert secret not in printed, printed
+
+
+# The lines of the transport go through telegram.utils.log
+
+def test_log_and_echo_are_the_ones_of_the_log_module(monkeypatch):
+    calls = []
+    monkeypatch.setattr(tr_module, 'log', lambda *args: calls.append(('log', args)))
+    monkeypatch.setattr(tr_module, 'echo', lambda *args: calls.append(('echo', args)))
+
+    TelegramRequests._log('a line')
+    TelegramRequests._log('a cyan line', style='cyan')
+    TelegramRequests._log('a plain line', None)
+    TelegramRequests._echo('a message')
+
+    assert calls == [
+        ('log', ('a line', 'red')), ('log', ('a cyan line', 'cyan')), ('log', ('a plain line', None)),
+        ('echo', ('a message',)),
+    ]
+    assert (tr_module.log, tr_module.echo) != (log_module.log, log_module.echo)  # the patches are in place
+
+
+def test_transport_has_no_output_code_of_its_own():
+    assert tr_module.log is log_module.log and tr_module.echo is log_module.echo
+    for name in ('_LogConsole', 'Console', 'Text', 'builtins', 'sys'):
+        assert not hasattr(tr_module, name), name
+
+
+@pytest.mark.parametrize('case', ['rejected', 'network error', 'no token', 'proxy', '200 without ok', 'body'])
+def test_handler_of_set_log_handler_gets_every_line_of_post(make_requests, fake_post, capsys, case):
+    lines = []
+    telegram.set_log_handler(lines.append)
+    tg = make_requests(max_request_attempts=1)
+    data = MESSAGE
+    expected = {
+        'rejected': ["|WARNING| Telegram rejected 'sendMessage': HTTP 400: Bad Request"],
+        'network error': [
+            "|WARNING| Attempt 1/1 to send 'sendMessage' failed: ConnectionError: Connection refused",
+            '|WARNING| Telegram send failed after 1 attempts / 0 s: ConnectionError: Connection refused',
+        ],
+        '200 without ok': [f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}{BLOCKED_PAGE}"],
+    }
+
+    if case == 'rejected':
+        fake_post(error_response(400, 'Bad Request'))
+    elif case == 'network error':
+        fake_post(not_sent(requests.exceptions.ConnectionError('Connection refused')))
+    elif case == '200 without ok':
+        fake_post(response(200, text=BLOCKED_PAGE))
+    elif case == 'body':
+        fake_post(response(200))
+        data = {'chat_id': CHAT_ID, 'text': '\ud800'}
+    else:
+        fake_post(response(200))
+        expected[case] = setup_print_case(tg, case)
+
+    tg.post('sendMessage', data=data)
+
+    if case == 'body':
+        assert len(lines) == 1 and lines[0].startswith("|WARNING| Unable to prepare 'sendMessage': "), lines
+    else:
+        assert lines == expected[case]
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ('', '')
+
+
+def test_handler_that_raises_does_not_break_post(make_requests, fake_post, capsys):
+    telegram.set_log_handler(failing_print(RuntimeError('the log is closed')))
+    post = fake_post(requests.exceptions.ConnectionError('Connection reset'), response(200))
+
+    assert make_requests().post('sendMessage', data=MESSAGE) is True
+
+    assert len(post.calls) == 2
+    assert capsys.readouterr().out == ''

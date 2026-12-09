@@ -38,6 +38,7 @@ media_group_module = importlib.import_module('telegram.Send.MediaGroup')
 document_module = importlib.import_module('telegram.Send.Document')
 message_module = importlib.import_module('telegram.Send.Message')
 request_module = importlib.import_module('telegram.Send.tools.telegram_request')
+log_module = importlib.import_module('telegram.utils.log')
 
 ProxyChecker = proxy_checker_module.ProxyChecker
 CHUNK = Config.MAX_MEDIA_GROUP_LENGTH
@@ -205,6 +206,16 @@ class FakeRequests(object):
 
 
 class FakeResponse(object):
+    """
+    An answer of the fake requests.post. Like a requests.Response taken with stream=True it gives its body
+    in blocks: post() never reads an answer in one piece.
+
+    :param status_code: The HTTP status.
+    :param body: The body, sent as JSON. Without one a 200 says {"ok": true} and any other status {"ok": false}.
+    """
+    encoding = 'utf-8'
+    raw = None
+
     def __init__(self, status_code=200, body=None):
         self.status_code = status_code
         self._body = {'ok': status_code == 200} if body is None else body
@@ -213,6 +224,10 @@ class FakeResponse(object):
 
     def json(self):
         return self._body
+
+    def iter_content(self, chunk_size=1):
+        content = self.text.encode(self.encoding)
+        return iter([content[start:start + chunk_size] for start in range(0, len(content), chunk_size)])
 
     def close(self):
         self.closed += 1
@@ -794,7 +809,7 @@ def test_media_group_sent_chunks_print_nothing(tmp_path, log_calls, capsys):
 
 def test_media_group_chunk_warning_falls_back_to_ascii_print(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
-        request_module._LogConsole, 'print', failing(UnicodeEncodeError('charmap', u'Ё', 0, 1, 'undefined'))
+        log_module._LogConsole, 'print', failing(UnicodeEncodeError('charmap', u'Ё', 0, 1, 'undefined'))
     )
     fake = FakeRequests(False)
 
@@ -814,7 +829,7 @@ def test_media_group_chunk_warning_falls_back_to_ascii_print(tmp_path, monkeypat
 def test_failing_output_does_not_break_media_group(tmp_path, monkeypatch, capsys, error):
     opened = track_open(monkeypatch, media_group_module)
     fake = FakeRequests(False)
-    monkeypatch.setattr(request_module._LogConsole, 'print', failing(error))
+    monkeypatch.setattr(log_module._LogConsole, 'print', failing(error))
 
     with monkeypatch.context() as patch:
         patch.setattr(builtins, 'print', failing(OSError(22, 'Invalid argument')))
@@ -875,7 +890,7 @@ def test_broken_pipe_stdout_does_not_stop_media_group(tmp_path, monkeypatch):
 def test_keyboard_interrupt_while_printing_the_chunk_warning_is_not_swallowed(tmp_path, monkeypatch):
     opened = track_open(monkeypatch, media_group_module)
     fake = FakeRequests(False)
-    monkeypatch.setattr(request_module._LogConsole, 'print', failing(KeyboardInterrupt()))
+    monkeypatch.setattr(log_module._LogConsole, 'print', failing(KeyboardInterrupt()))
 
     with pytest.raises(KeyboardInterrupt):
         MediaGroup(fake).send(make_files(tmp_path, CHUNK + 1))

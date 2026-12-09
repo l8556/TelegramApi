@@ -1283,6 +1283,102 @@ def test_check_with_missing_ca_bundle_returns_false_without_connecting(
     assert lines(capsys) == [unreachable('OSError')]
 
 
+# ProxyChecker: a proxy url with a login and no host. requests raises a TypeError for it, not an error of a check
+
+NO_HOST_URLS = [
+    'http://user:secret@', 'http://user:secret@:', 'http://user:secret@:3128', 'http://user:secret@/',
+    'http://user:secret@?x=1', 'http://user@', 'http://:@', 'https://user:secret@', '//user:secret@',
+]
+
+
+@pytest.mark.parametrize('url', NO_HOST_URLS)
+def test_check_of_a_proxy_url_with_a_login_and_no_host_fails_without_a_request(checker_post, clock, capsys, url):
+    """
+    The url is refused the way requests refuses a proxy url without a host, and the result is remembered
+    like the one of any other failed check.
+    """
+    proxies = {'http': url, 'https': url}
+
+    assert ProxyChecker.check(proxies) is False
+    assert ProxyChecker.check(dict(proxies)) is False
+
+    assert checker_post.calls == []
+    assert lines(capsys) == [unreachable('InvalidProxyURL')]
+    assert ProxyChecker._failed_checks == {frozenset(proxies.items()): clock.now}
+    assert ProxyChecker._checked_proxies == {}
+
+
+def test_proxy_with_a_login_and_no_address_gives_no_configs_through_requests(real_post, capsys):
+    """
+    Real requests: without the check of the url this raises
+    TypeError: sequence item 1: expected str instance, NoneType found.
+    """
+    proxy = Proxy('user', 'secret', '', '')
+    assert proxy.urls == {'http': 'http://user:secret@:', 'https': 'http://user:secret@:'}
+
+    assert proxy.configs == {}
+
+    assert real_post == []
+    assert lines(capsys) == [unreachable('InvalidProxyURL')]
+
+
+def test_proxy_without_a_login_and_an_address_gives_no_configs_through_requests(real_post, capsys):
+    """
+    Real requests refuse this url themselves: both kinds of a url without a host end in the same line.
+    """
+    assert Proxy(None, None, '', '').configs == {}
+
+    assert real_post == []
+    assert lines(capsys) == [unreachable('InvalidProxyURL')]
+
+
+def test_telegram_with_a_proxy_that_has_a_login_and_no_address_does_not_raise(real_wiring, real_post, capsys):
+    tg = Telegram(TOKEN, CHAT_ID, proxy=Proxy('user', 'secret', '', ''))
+
+    assert tg.requests.proxies == {}
+    assert real_post == []
+    assert lines(capsys) == [unreachable('InvalidProxyURL')]
+
+
+@pytest.mark.parametrize('api_host, posted', [('https://api.telegram.org', True), ('http://127.0.0.1:8081', False)])
+def test_check_looks_only_at_the_proxy_url_that_requests_takes_for_the_api_host(
+        checker_post, monkeypatch, api_host, posted
+):
+    """
+    A url without a host under the other scheme is never used for the request of the check.
+    """
+    monkeypatch.setattr(Config, 'API_HOST', api_host)
+    proxies = {'http': 'http://user:secret@', 'https': PROXY_URL}
+
+    assert ProxyChecker.check(proxies) is posted
+    assert checker_post.calls == ([proxies] if posted else [])
+
+
+@pytest.mark.parametrize('url', [
+    'http://:3128', 'http://', 'http://@', 'http://user:secret@[', 'http://user:secret@10.0.0.1',
+    'http://user:secret@10.0.0.1:99999', '',
+])
+def test_check_leaves_every_other_proxy_url_to_requests(checker_post, url):
+    """
+    Only a login without a host is refused before the request. requests refuses the other urls that are not
+    valid itself, with an error that the check takes (see CHECK_FAILURES).
+    """
+    proxies = {'http': url, 'https': url}
+
+    assert ProxyChecker.check(proxies) is True
+    assert checker_post.calls == [proxies]
+
+
+@pytest.mark.parametrize('api_host', ['http://[', 'not a url', ''])
+def test_check_with_an_api_host_that_cannot_be_parsed_leaves_the_proxy_url_to_requests(
+        checker_post, monkeypatch, api_host
+):
+    monkeypatch.setattr(Config, 'API_HOST', api_host)
+
+    assert ProxyChecker.check(PROXIES) is True
+    assert checker_post.calls == [PROXIES]
+
+
 # ProxyChecker: how long a result is remembered
 
 def test_check_posts_once_per_distinct_proxy_dict(checker_post):
@@ -1424,4 +1520,148 @@ def test_login_and_password_of_a_file_keep_the_whitespace_around_them(tmp_path, 
 
     assert (proxy.login, proxy.password) == (' user ', ' secret ')
     assert proxy.urls == {'http': url, 'https': url}
+    assert lines(capsys) == []
+
+
+# TelegramRequests.post(): a proxy that was not there when the object was created
+
+VIA_PROXY = '|INFO| The message to Telegram will be sent via proxy'
+MESSAGE = {'chat_id': CHAT_ID, 'text': 'report'}
+
+
+class SendPost(object):
+    """
+    Stands in for requests.post of the transport: records the proxies of every request and answers 200 {"ok": true}.
+    """
+
+    def __init__(self):
+        self.proxies = []
+
+    def __call__(self, url, **kwargs):
+        self.proxies.append(dict(kwargs['proxies']))
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"ok": true}'
+        response._content_consumed = True
+        return response
+
+
+@pytest.fixture
+def send_post(monkeypatch):
+    fake = SendPost()
+    monkeypatch.setattr(request_module.requests, 'post', fake)
+    return fake
+
+
+def test_post_uses_the_proxy_once_it_answers(real_wiring, checker_post, send_post, clock, capsys):
+    """
+    The proxy is down when the object is created. post() asks for it again: the checker remembers the failed
+    check for Config.PROXY_RECHECK_TIME, then it makes the request again, and the proxy that answers is used.
+    """
+    checker_post.failing.add(PROXY_URL)
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID, proxy=Proxy('user', 'secret', '10.0.0.1', 3128))
+    assert tg.proxies == {}
+    assert lines(capsys) == [unreachable()]
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    checker_post.failing.clear()  # the proxy is up again
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert send_post.proxies == [{}, {}]
+    assert checker_post.calls == [PROXIES]  # the failed check is remembered: these calls of post() cost no request
+    assert lines(capsys) == []
+    clock.now += Config.PROXY_RECHECK_TIME
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert send_post.proxies == [{}, {}, PROXIES, PROXIES]
+    assert checker_post.calls == [PROXIES, PROXIES]
+    assert tg.proxies == PROXIES
+    assert lines(capsys) == [VIA_PROXY, VIA_PROXY]
+
+
+def test_post_checks_a_proxy_that_is_still_down_once_per_recheck_time(
+        real_wiring, checker_post, send_post, clock, capsys
+):
+    checker_post.failing.add(PROXY_URL)
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID, proxy=Proxy('user', 'secret', '10.0.0.1', 3128))
+
+    for _ in range(3):
+        clock.now += Config.PROXY_RECHECK_TIME
+        assert tg.post('sendMessage', data=MESSAGE) is True
+        assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert send_post.proxies == [{}] * 6
+    assert checker_post.calls == [PROXIES] * 4  # the constructor and one check per recheck time
+    assert lines(capsys) == [unreachable()] * 4
+
+
+def test_post_uses_a_default_proxy_file_written_after_the_object_was_created(
+        real_wiring, default_file, checker_post, send_post, capsys
+):
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID)
+    assert tg.proxies == {}
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    write_json(default_file, CONFIG)
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    default_file.unlink()
+    assert tg.post('sendMessage', data=MESSAGE) is True  # the object has its proxy: the file is not looked for
+
+    assert send_post.proxies == [{}, PROXIES, PROXIES]
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == [VIA_PROXY, VIA_PROXY]
+
+
+def test_post_uses_a_named_proxy_file_written_after_the_object_was_created(
+        real_wiring, tmp_path, checker_post, send_post, capsys
+):
+    """
+    The line about the missing file is printed once, not by every post().
+    """
+    path = tmp_path / 'ci' / 'proxy.json'
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID, proxy_file=str(path))
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert lines(capsys) == [not_found(str(path))]
+    write_json(path, CONFIG)
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert send_post.proxies == [{}, {}, PROXIES]
+    assert lines(capsys) == [VIA_PROXY]
+
+
+def test_post_of_an_object_without_any_proxy_makes_no_check_and_prints_nothing(
+        real_wiring, checker_post, send_post, json_reads, capsys
+):
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID)
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert send_post.proxies == [{}, {}]
+    assert checker_post.calls == []
+    assert json_reads == []  # there is no proxy file: nothing is read
+    assert lines(capsys) == []
+
+
+def test_post_does_not_send_through_a_proxy_whose_recheck_fails_with_an_unexpected_error(
+        real_wiring, send_post, monkeypatch, capsys
+):
+    """
+    An error that the checker does not take (here a TypeError of its post) must not stop the send.
+    """
+    def _post(url, **kwargs):
+        raise TypeError('sequence item 1: expected str instance, NoneType found')
+
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID)
+    tg._proxy_source = (Proxy('user', 'secret', '10.0.0.1', 3128), None)
+    monkeypatch.setattr(proxy_checker_module, 'post', _post)
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert send_post.proxies == [{}]
     assert lines(capsys) == []

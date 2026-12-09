@@ -1,27 +1,29 @@
 # -*- coding: utf-8 -*-
 import bisect
-import builtins
 import io
+import json
+import logging
 import math
 import re
-import sys
+import threading
 import time
 import uuid
-from functools import wraps
 from http.client import HTTPException
 from os.path import basename
-from typing import Optional, Tuple, Union
-from urllib.parse import quote
+from typing import Iterator, Optional, Tuple, Union
+from urllib.parse import quote, unquote
 from urllib.request import getproxies
 
 import requests
 from requests.exceptions import RequestException
-from requests.utils import get_environ_proxies, guess_filename, select_proxy, to_key_val_list
-from rich.console import Console
-from rich.text import Text
+from requests.utils import (
+    get_environ_proxies, guess_filename, guess_json_utf, requote_uri, select_proxy, to_key_val_list
+)
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
+from urllib3.util import parse_url
 
 from ...utils import Str
+from ...utils.log import echo, log
 from ...Proxy import Proxy, ProxyFile
 from ...Auth import Auth
 from ...config import Config
@@ -42,6 +44,112 @@ MAX_SOCKET_TIMEOUT = (2 ** 31 - 1) // 1000
 # The part of the token after the colon and a proxy password are masked wherever they stand only if they have
 # at least this many characters: masking a short word would replace parts of ordinary text and show the word.
 MIN_SECRET_LENGTH = 8
+# The body of an answer is read in blocks of this size and up to MAX_ANSWER_SIZE bytes. An answer of the Bot API
+# to a send has a few kilobytes: a longer body is not an answer of it and is not read further.
+ANSWER_BLOCK_SIZE = 16384
+MAX_ANSWER_SIZE = 2 ** 20
+
+
+class _TokenFilter(logging.Filter):
+    """
+    Masks bot tokens in the records of urllib3, which logs every request at DEBUG level with its path:
+    'POST /bot<token>/sendMessage'. A caller that turns DEBUG on for the root logger would get the token
+    in its log.
+
+    Only the exact tokens that were added are masked, as they are and percent-encoded, and a record without
+    one of them is left as it is. A token shorter than MIN_SECRET_LENGTH is masked only where it stands
+    in a path, as '/bot<token>/': on its own it could be a part of any other text. Never raises.
+
+    There is one filter for the process, _TOKEN_FILTER: every TelegramRequests adds its token to it.
+    """
+    LOGGER = 'urllib3.connectionpool'
+
+    def __init__(self):
+        super().__init__()
+        self._lock = threading.Lock()
+        self._tokens = set()
+        self._masks = ()  # (text to find, text to put in its place), the longest text first
+
+    def add(self, token) -> None:
+        """
+        Adds a token to mask and puts the filter on the logger of urllib3, if it is not there yet.
+
+        :param token: The token. Nothing is added for an empty one.
+        """
+        try:
+            token = str(token) if token else ''
+
+            if not token:
+                return
+
+            logging.getLogger(self.LOGGER).addFilter(self)
+
+            if token in self._tokens:
+                return
+
+            masks = {}
+
+            for form in self._forms(token):
+                if len(form) >= MIN_SECRET_LENGTH:
+                    masks[form] = '***'
+                else:
+                    masks[f"/bot{form}/"] = '/bot***/'
+
+            with self._lock:
+                masks.update(self._masks)
+                self._tokens.add(token)
+                self._masks = tuple(sorted(masks.items(), key=lambda mask: len(mask[0]), reverse=True))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _forms(token: str) -> list:
+        """
+        Returns the token as it is and the ways it is written in the path of a url.
+        A way that cannot be built for this token is left out.
+        """
+        forms = [token]
+
+        for encode in (lambda: quote(token, safe='', errors='surrogatepass'), lambda: requote_uri(token)):
+            try:
+                forms.append(encode())
+            except Exception:
+                pass
+
+        return forms
+
+    def clear(self) -> None:
+        """
+        Forgets the tokens and takes the filter off the logger: for tests.
+        """
+        with self._lock:
+            self._tokens = set()
+            self._masks = ()
+
+        logging.getLogger(self.LOGGER).removeFilter(self)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        """
+        Masks the tokens in the text of the record. The record is always let through.
+        """
+        masks = self._masks
+
+        if masks:
+            try:
+                text = masked = record.getMessage()
+
+                for secret, mask in masks:
+                    masked = masked.replace(secret, mask)
+
+                if masked != text:
+                    record.msg, record.args = masked, ()
+            except Exception:
+                pass
+
+        return True
+
+
+_TOKEN_FILTER = _TokenFilter()
 
 
 class _FilePart:
@@ -216,36 +324,16 @@ class _Body(io.BufferedIOBase):
         return blocks[0] if len(blocks) == 1 else b''.join(blocks)
 
 
-class _LogConsole(Console):
-    def on_broken_pipe(self) -> None:
-        """
-        Ignores a closed stdout. rich would replace stdout with devnull and raise SystemExit(1).
-        """
-
-
-def with_token_only(func):
-    @wraps(func)
-    def _check(self, *args, **kwargs):
-        if self.auth.token:
-            return func(self, *args, **kwargs)
-        self._log('pls check token')
-        return False
-
-    return _check
-
-def with_chat_id_only(func):
-    @wraps(func)
-    def _check(self, *args, **kwargs):
-        if self.auth.chat_id:
-            return func(self, *args, **kwargs)
-        self._log('pls check chat id')
-        return False
-
-    return _check
-
 class TelegramRequests:
     """
     Sends requests to the Telegram Bot API with timeouts and retries.
+
+    After a post() call the attribute `last_error` tells why it returned False: the reason as one line,
+    with the token and the proxy passwords masked. It is None after a post() that returned True and before
+    the first call.
+
+    urllib3 logs the path of every request, which has the token, at DEBUG level. Creating an object adds
+    its token to the filter that masks it in those records (see _TokenFilter).
 
     :param token: Telegram bot token.
     :param chat_id: ID of the chat where messages are sent.
@@ -257,20 +345,28 @@ class TelegramRequests:
     :param timeout: Timeout of one request: (connect, read) in seconds or one number for both.
         Files are uploaded in 16 KB blocks and the connect timeout limits each block,
         so it is also the longest time an upload may go without progress. Default is Config.REQUEST_TIMEOUT.
+        On Windows Ctrl+C during a request takes effect when the current socket wait ends, at most
+        the timeout later; Ctrl+Break stops the process at once.
     :param max_send_time: Time limit of one post() call with all its retries, in seconds. It is checked between
         attempts: the timeouts of an attempt are cut to the time left, and a retry is not started when less than
         MIN_ATTEMPT_TIME seconds are left (less than the read timeout, if it is shorter). It is checked during
         an upload too, before every block: an upload that is not finished when the time has passed is stopped
-        and post() returns False, so a big file on a slow connection needs a longer limit.
-        Default is Config.MAX_SEND_TIME.
+        and post() returns False, so a big file on a slow connection needs a longer limit. The body of
+        the answer is read in blocks, and the reading stops when the time has passed. The time to resolve
+        the host name and a peer that sends its status line and headers byte by byte are limited only by
+        the timeouts. So is the body of a redirect (a 3xx answer with a Location header): requests reads it
+        itself, whatever its size. Default is Config.MAX_SEND_TIME.
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came (a read timeout, a connection closed without an answer). Telegram may have accepted such a request,
         so every repeat can post the message once more. Default is 1.
-    :raises ValueError: If one of these five settings is not a number (a whole number for max_request_attempts
-        and unconfirmed_retries), if interval is negative, or if timeout or max_send_time is not above zero.
+    :param api_host: Address of the Bot API server, for example of a local one: 'http://127.0.0.1:8081'.
+        Default is Config.API_HOST, read when the object is created.
+    :raises ValueError: If one of the five settings from max_request_attempts to unconfirmed_retries is not
+        a number (a whole number for max_request_attempts and unconfirmed_retries), if interval is negative,
+        or if timeout or max_send_time is not above zero.
         max_request_attempts below 1 means 1, unconfirmed_retries below 0 means 0, None means the default.
     """
-    _API_HOST = Config.API_HOST
+    _API_HOST = None  # Set to use this address instead of Config.API_HOST: for tests
     _BOT_PATH = re.compile(r'/bot[^/\s]+')
     _URL_PASSWORD = re.compile(r'(://[^/\s:]*):[^/\s]*@')
     _URL_CUT = re.compile(r'[/?#\\]')
@@ -289,7 +385,8 @@ class TelegramRequests:
             interval: Optional[float] = 5,
             timeout: Union[tuple, float, None] = None,
             max_send_time: Optional[float] = None,
-            unconfirmed_retries: Optional[int] = 1
+            unconfirmed_retries: Optional[int] = 1,
+            api_host: Optional[str] = None
         ):
         self.max_request_attempts = self._count('max_request_attempts', max_request_attempts, self._DEFAULT_ATTEMPTS, 1)
         self.interval = self._number('interval', interval, self._DEFAULT_INTERVAL)
@@ -298,12 +395,13 @@ class TelegramRequests:
         self.unconfirmed_retries = self._count(
             'unconfirmed_retries', unconfirmed_retries, self._DEFAULT_UNCONFIRMED_RETRIES, 0
         )
+        self.last_error: Optional[str] = None
         self.auth = Auth(token=token, chat_id=chat_id)
-        self.tg_host = Str.delete_last_slash(self._API_HOST)
+        self.tg_host = Str.delete_last_slash(str(api_host or self._API_HOST or Config.API_HOST))
+        self._proxy_source = (proxy, proxy_file)
         self.proxies: dict = self._get_proxies(proxy, proxy_file)
+        _TOKEN_FILTER.add(self.auth.token)
 
-    @with_chat_id_only
-    @with_token_only
     def post(self, mode: str, data: dict, files: dict = None, max_request_attempts: Optional[int] = None) -> bool:
         """
         Sends a request to the Telegram Bot API. Never raises on network errors or error responses.
@@ -314,23 +412,42 @@ class TelegramRequests:
         (a request without a body is not counted). An upload that is still going on when max_send_time has
         passed is stopped, and no further attempt is made.
 
+        The request is accepted when the answer has the status 200 and its body is a JSON object with
+        "ok": true. A 200 with any other body (a page of a gateway, "ok": false, a body over
+        MAX_ANSWER_SIZE bytes) is a failure and is not retried. A 200 whose body could not be read to its end
+        (the connection broke, max_send_time passed) counts as accepted: the request must not be sent again.
+
         The body is prepared once and every attempt sends the same body. A file on disk (a binary file object
         with a file descriptor) is not loaded into memory: it is read in blocks while it is sent, on every
         attempt from its start and up to the size it had when the body was prepared. If it has become shorter
         by then, the attempt fails like an upload that broke off. Other file values are read once, from their
         start, and kept in memory.
 
+        Without a proxy, the proxy that the object was created with is asked for again: one that did not
+        answer then is used once it does. This check is made within max_send_time.
+
         :param mode: Bot API method, e.g. 'sendMessage'.
         :param data: Form fields of the request.
         :param files: Files of the request: {field: file object} or {field: (filename, file object, ...)}.
         :param max_request_attempts: Maximum number of attempts for this call, at least one attempt is made.
             Default is the instance value.
-        :return: True if Telegram accepted the request, False otherwise.
+        :return: True if Telegram accepted the request. False otherwise: one line says why, and last_error
+            keeps the reason. Without the token or the chat id nothing is sent.
         """
+        target = self._describe(mode, files)
+        missing = [
+            name for name, value in (('Telegram token', self.auth.token), ('chat id', self.auth.chat_id))
+            if not value
+        ]
+
+        if missing:
+            reason = f"the {' and the '.join(missing)} {'are' if len(missing) > 1 else 'is'} not set"
+            return self._fail(f"|WARNING| Unable to send {target}: {reason}", reason)
+
+        _TOKEN_FILTER.add(self.auth.token)
         attempts = self.max_request_attempts if max_request_attempts is None else max_request_attempts
         max_attempts = self._count('max_request_attempts', attempts, self._DEFAULT_ATTEMPTS, 1)
         min_attempt_time = self._get_min_attempt_time()
-        target = self._describe(mode, files)
         start = time.monotonic()
         deadline = start + self.max_send_time
         attempt, unconfirmed, last_error = 0, 0, 'no attempts were made'
@@ -340,15 +457,24 @@ class TelegramRequests:
             body.deadline = deadline
             size = body.len
         except Exception as e:
-            self._log(f"|WARNING| Unable to prepare {target}: {self._error_text(e)}")
-            return False
-
-        if self._proxy_url_is_cut(self._get_url(mode)):
-            self._log(
-                f"|WARNING| Unable to send {target}: the proxy url is not valid. A '/', '?', '#' or '\\' in its "
-                f"login or password must be percent-encoded (%2F, %3F, %23, %5C)"
+            error = self._error_text(e)
+            return self._fail(
+                f"|WARNING| Unable to prepare {target}: {error}", f"the request was not prepared: {error}"
             )
-            return False
+
+        self._recheck_proxy()
+        url = self._get_url(mode)
+
+        if self._proxy_url_is_cut(url):
+            reason = (
+                "the proxy url is not valid. A '/', '?', '#' or '\\' in its login or password must be "
+                "percent-encoded (%2F, %3F, %23, %5C)"
+            )
+            return self._fail(f"|WARNING| Unable to send {target}: {reason}", reason)
+
+        if self._proxy_url_has_no_host(url):
+            reason = "the proxy url is not valid: it has a login and no host"
+            return self._fail(f"|WARNING| Unable to send {target}: {reason}", reason)
 
         while attempt < max_attempts:
             remaining = deadline - time.monotonic()
@@ -365,7 +491,7 @@ class TelegramRequests:
 
             try:
                 response = requests.post(
-                    self._get_url(mode),
+                    url,
                     data=body if size else None,
                     headers=headers,
                     proxies=self.proxies,
@@ -384,8 +510,7 @@ class TelegramRequests:
                         f"at {uploaded:,} of {size:,} bytes"
                     )
                 elif isinstance(e, (ValueError, OverflowError)):
-                    self._log(f"|WARNING| Unable to send {target}: {last_error}")
-                    return False
+                    return self._fail(f"|WARNING| Unable to send {target}: {last_error}", last_error)
                 elif size and uploaded >= size and not body.in_flight:
                     unconfirmed += 1
                     note = '. The request was sent in full: the message may have been delivered'
@@ -398,22 +523,28 @@ class TelegramRequests:
                 pause = self.interval
             else:
                 status_code = response.status_code
-                if status_code == 200:
-                    # The status and the headers are enough: an answer that breaks off after them must not
-                    # send the request again
-                    self._close(response)
+                body_json, complete = self._read_body(response, deadline)
+
+                if status_code == 200 and (not complete or body_json.get('ok') is True):
+                    # Without the end of the body the status has to be enough: an answer that breaks off
+                    # after a 200 must not send the request again
+                    self.last_error = None
                     return True
 
-                body_json = self._parse_body(response)
-                last_error = self._shorten(
-                    self._hide_secrets(f"HTTP {status_code}: {body_json.get('description', body_json)}")
-                )
+                description = body_json.get('description', body_json)
+
+                if status_code == 200:
+                    status = 'HTTP 200 without "ok": true'
+                    description = 'an empty body' if body_json == {'description': ''} else description
+                else:
+                    status = f"HTTP {status_code}"
+
+                last_error = self._shorten(self._hide_secrets(f"{status}: {description}"))
 
                 if status_code == 429:
                     pause = self._get_retry_after(body_json) + 2
                 elif status_code < 500:
-                    self._log(f"|WARNING| Telegram rejected {target}: {last_error}")
-                    return False
+                    return self._fail(f"|WARNING| Telegram rejected {target}: {last_error}", last_error)
                 else:
                     pause = self.interval
 
@@ -436,14 +567,43 @@ class TelegramRequests:
         elapsed = f"{attempt} attempts / {time.monotonic() - start:.0f} s"
 
         if unconfirmed:
-            self._log(
-                f"|WARNING| Telegram send was not confirmed after {elapsed}: {last_error}. Attempts that sent "
-                f"the request in full and got no answer: {unconfirmed}, the message may have been delivered"
+            last_error = (
+                f"{last_error}. Attempts that sent the request in full and got no answer: {unconfirmed}, "
+                f"the message may have been delivered"
             )
-        else:
-            self._log(f"|WARNING| Telegram send failed after {elapsed}: {last_error}")
+            return self._fail(f"|WARNING| Telegram send was not confirmed after {elapsed}: {last_error}", last_error)
 
+        return self._fail(f"|WARNING| Telegram send failed after {elapsed}: {last_error}", last_error)
+
+    def _fail(self, line: str, reason: str) -> bool:
+        """
+        Ends a post() that failed: prints its line and keeps the reason in last_error, as one line.
+
+        :param line: The line to print.
+        :param reason: Why the request was not sent or not accepted, with its secrets masked already.
+        :return: False, the result of the post().
+        """
+        self._log(line)
+        self.last_error = ' '.join(part.strip() for part in str(reason).splitlines() if part.strip())
         return False
+
+    def _recheck_proxy(self) -> None:
+        """
+        Asks again for the proxy that the object was created with, if it has none now: a proxy that did not
+        answer then is taken once it does. A request is made only when the checker does not know the answer:
+        it keeps a failed check for Config.PROXY_RECHECK_TIME seconds. Never raises: without a proxy
+        the proxies stay as they are.
+        """
+        if self.proxies:
+            return
+
+        try:
+            proxies = self._get_proxies(*self._proxy_source)
+        except Exception:
+            return
+
+        if proxies:
+            self.proxies = proxies
 
     def _get_url(self, mode: str) -> str:
         return f"{self.tg_host}/bot{self.auth.token}/{mode}"
@@ -565,6 +725,9 @@ class TelegramRequests:
         _proxy_url_is_cut). On its own a password is masked only if it is long and is not a part of the API host:
         masking a short word that the text has anyway would show what the password is.
 
+        A proxy url holds its login and password percent-encoded. The password is masked in that form and
+        in the one it was given in, unquoted: by its place after the unquoted login and, if it is long, on its own.
+
         NUL characters are removed first: a page in UTF-16 that requests reads as Latin-1 has one after every
         character, and no secret would be found in it.
         """
@@ -572,6 +735,7 @@ class TelegramRequests:
         secrets = []
         token = str(self.auth.token) if self.auth.token else ''
         token_secret = token.partition(':')[2]
+        host = str(self.tg_host).lower()
 
         if token:
             secrets.extend([token, quote(token, safe='', errors='surrogatepass')])
@@ -587,8 +751,14 @@ class TelegramRequests:
                 if cut_password and cut_password != password:
                     text = text.replace(f"{login}:{cut_password}", f"{login}:***")
 
-                if len(password) >= MIN_SECRET_LENGTH and password.lower() not in str(self.tg_host).lower():
-                    secrets.extend([password, quote(password, safe='', errors='surrogatepass')])
+                raw_login, raw_password = self._unquote(login), self._unquote(password)
+
+                if (raw_login, raw_password) != (login, password):
+                    text = text.replace(f"{raw_login}:{raw_password}@", f"{raw_login}:***@")
+
+                for form in (password, raw_password):
+                    if len(form) >= MIN_SECRET_LENGTH and form.lower() not in host:
+                        secrets.extend([form, quote(form, safe='', errors='surrogatepass')])
 
         for secret in sorted(set(secrets), key=len, reverse=True):
             text = text.replace(secret, '***')
@@ -597,6 +767,17 @@ class TelegramRequests:
             text = re.sub(re.escape(token_secret), '***', text, flags=re.IGNORECASE)
 
         return self._URL_PASSWORD.sub(r'\1:***@', text)
+
+    @staticmethod
+    def _unquote(value: str) -> str:
+        """
+        Returns the login or the password of a proxy url as it was before it was percent-encoded.
+        Proxy encodes a lone surrogate too, so it is decoded here; bytes that are not UTF-8 are replaced.
+        """
+        try:
+            return unquote(value, errors='surrogatepass')
+        except UnicodeError:
+            return unquote(value)
 
     def _get_proxy_urls(self) -> list:
         """
@@ -622,19 +803,42 @@ class TelegramRequests:
         a host or a port and looked up as a host name. A proxy url with an '@' in its path looks the same.
         The address starts where it does for urllib3: after 'scheme://', or after '//' at the start of the url.
         """
+        proxy_url = self._get_proxy_url(url)
+        start = self._URL_START.match(proxy_url)
+        address = proxy_url[start.end():] if start else proxy_url
+        cut = self._URL_CUT.search(address)
+        return bool(cut) and '@' in address[cut.start():]
+
+    def _proxy_url_has_no_host(self, url: str) -> bool:
+        """
+        Tells whether the proxy that requests would take for the url, of the instance or of the environment,
+        has a login and no host, like 'http://login:password@'.
+
+        requests refuses a proxy url without a host with an InvalidProxyURL, which post() takes like any
+        other url that is not valid. With a login before the missing host it raises a TypeError instead:
+        that is no error of the network and would leave post(). So such a url is not given to requests.
+        """
+        try:
+            proxy = parse_url(self._get_proxy_url(url))
+        except ValueError:  # LocationParseError: requests refuses a url that cannot be parsed itself
+            return False
+
+        return bool(proxy.auth) and not proxy.host
+
+    def _get_proxy_url(self, url: str) -> str:
+        """
+        Returns the url of the proxy that requests would take for the url: the one of the instance, or
+        the one of the environment for a scheme that the instance has no proxy for. An empty string when
+        there is no proxy or the proxies cannot be read.
+        """
         try:
             own_proxies = dict(self.proxies or {})
             proxies = {**get_environ_proxies(url, no_proxy=own_proxies.get('no_proxy')), **own_proxies}
             # requests drops the proxies whose value is None before it selects one
             proxies = {key: value for key, value in proxies.items() if value is not None}
-            proxy_url = str(select_proxy(url, proxies) or '')
+            return str(select_proxy(url, proxies) or '')
         except Exception:
-            return False
-
-        start = self._URL_START.match(proxy_url)
-        address = proxy_url[start.end():] if start else proxy_url
-        cut = self._URL_CUT.search(address)
-        return bool(cut) and '@' in address[cut.start():]
+            return ''
 
     @staticmethod
     def _shorten(text: str) -> str:
@@ -643,71 +847,147 @@ class TelegramRequests:
     @staticmethod
     def _log(text: str, style: Optional[str] = 'red') -> None:
         """
-        Prints a line to stdout. The text is printed as is (no rich markup or emoji codes), characters that stdout
-        cannot encode are backslash-escaped, and a failed print never breaks the send.
+        Prints a line of the package: see telegram.utils.log.log. A failed print never breaks the send,
+        and a handler set with set_log_handler gets the line instead of stdout.
 
         :param text: The line to print.
         :param style: rich style of the line, None for no style.
         """
-        text = str(text)
-
-        try:
-            encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
-            text = text.encode(encoding, 'backslashreplace').decode(encoding)
-
-            if getattr(sys.stdout, 'rich_proxied_file', None) is not None:
-                # A rich Live/Progress display owns stdout: its proxy prints the line above the display.
-                # The proxy keeps of a line only what follows its last carriage return, so they are removed
-                builtins.print(text.replace('\r', ''))
-            else:
-                _LogConsole(soft_wrap=True).print(Text(text, style=style or ''))
-        except Exception:
-            try:
-                builtins.print(text.encode('ascii', 'backslashreplace').decode('ascii'))
-            except Exception:
-                pass
+        log(text, style)
 
     @staticmethod
     def _echo(text: str) -> None:
         """
-        Prints the text to stdout as it is, with its tabs, carriage returns and control characters.
-        Like _log, it backslash-escapes the characters that stdout cannot encode and never breaks the send.
+        Prints the text to stdout as it is: see telegram.utils.log.echo. A failed print never breaks the send.
 
         :param text: The text to print.
         """
-        text = str(text)
+        echo(text)
+
+    def _read_body(self, response: requests.Response, deadline: float) -> Tuple[dict, bool]:
+        """
+        Reads the body of the answer within its limits (see _read_content), closes the answer and parses
+        the body. Never raises.
+
+        :param response: The answer, taken with stream=True.
+        :param deadline: The time.monotonic() value at which the time of the post() is over.
+        :return: The body and whether it was read to its end. A body that was not gives False and
+            a description of the reason. A body longer than MAX_ANSWER_SIZE gives True and a description
+            with its start: nothing more of it is needed to tell that it is not an answer of the Bot API.
+        """
+        content, problem = self._read_content(response, deadline)
+
+        if problem:
+            return {'description': f"the body of the answer was not read ({problem})"}, False
+
+        encoding = getattr(response, 'encoding', None)
+
+        if len(content) > MAX_ANSWER_SIZE:
+            start = self._decode(content[:4 * MAX_ERROR_LENGTH], encoding)
+            return {'description': f"the answer is longer than {MAX_ANSWER_SIZE:,} bytes: {start}"}, True
+
+        return self._parse_body(self._decode(content, encoding)), True
+
+    def _read_content(self, response: requests.Response, deadline: float) -> Tuple[bytes, Optional[str]]:
+        """
+        Reads the body of the answer in blocks and closes the answer. Errors of the reading are not raised.
+
+        The reading stops after MAX_ANSWER_SIZE bytes: what is returned is then longer than that.
+        It also stops when the time is over. The first block is always taken, and after the deadline one more
+        read is made, which may find the end of the body: an answer that has arrived by then is not lost.
+        A block that still brings bytes then is not taken.
+
+        :return: The bytes that were read and why the body was not read to its end: the name of the error
+            class or a note about the time. None when the end was reached or the size was passed.
+        """
+        blocks, size, problem, expired = [], 0, None, False
 
         try:
-            encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
-            builtins.print(text.encode(encoding, 'backslashreplace').decode(encoding))
-        except OSError:
-            pass  # Nobody reads stdout, or it failed with the text in its buffer: a second print could repeat it
-        except Exception:
-            try:
-                builtins.print(text.encode('ascii', 'backslashreplace').decode('ascii'))
-            except Exception:
-                pass
+            for block in self._iter_content(response, deadline):
+                if expired:
+                    problem = 'the time limit has passed'
+                    break
 
-    @classmethod
-    def _parse_body(cls, response: requests.Response) -> dict:
-        """
-        Reads and parses the response body, then closes the response. Non-JSON bodies, e.g. an HTML 502 page
-        of a proxy, become {'description': text}. So do bodies nested too deep: json may still parse a nesting
-        that str() cannot print. A body that cannot be read (the connection broke after the status line)
-        becomes a description of that.
-        """
-        try:
-            try:
-                body = response.json()
-                text = str(body)
-            except (ValueError, RecursionError):
-                return {'description': response.text}
+                blocks.append(block)
+                size += len(block)
+
+                if size > MAX_ANSWER_SIZE:
+                    break
+
+                expired = time.monotonic() >= deadline
         except Exception as e:
-            return {'description': f"the body of the answer was not read ({type(e).__name__})"}
+            problem = type(e).__name__
         finally:
-            cls._close(response)
+            self._close(response)
 
-        return body if isinstance(body, dict) else {'description': text}
+        return b''.join(blocks), problem
+
+    def _iter_content(self, response: requests.Response, deadline: float) -> Iterator[bytes]:
+        """
+        Yields the body of the answer in blocks of at most ANSWER_BLOCK_SIZE bytes, decoded if it is compressed.
+
+        A block is what one read of the socket brings (read1 of urllib3 2.2 and newer): a body that arrives
+        byte by byte gives many small blocks, so the caller can stop between them. Before every read
+        the timeout of the socket is cut to the time left.
+
+        An answer whose body is in memory already is cut into blocks: requests reads the body of a redirect
+        (a 3xx with a Location) itself, before post() gets the answer. With an older urllib3 the body is read
+        as requests does it: there a block is waited for until it is full.
+        """
+        raw = getattr(response, 'raw', None)
+        read1 = getattr(raw, 'read1', None)
+
+        if getattr(response, '_content_consumed', False) or not callable(read1):
+            yield from response.iter_content(ANSWER_BLOCK_SIZE)
+            return
+
+        while True:
+            self._cut_read_timeout(raw, deadline)
+            block = read1(ANSWER_BLOCK_SIZE, decode_content=True)
+
+            if not block:
+                return
+
+            yield block
+
+    def _cut_read_timeout(self, raw, deadline: float) -> None:
+        """
+        Sets the timeout of the socket of the answer to the read timeout cut to the time left before
+        the deadline (at least 1 s): a body that stops arriving is then not waited for much longer than
+        the deadline. Does nothing when the socket cannot be reached: it keeps the timeout of the request.
+        """
+        try:
+            timeout = self._get_timeout(deadline - time.monotonic())
+            raw.connection.sock.settimeout(timeout[-1] if isinstance(timeout, tuple) else timeout)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _decode(content: bytes, encoding: Optional[str]) -> str:
+        """
+        Decodes the body of an answer with the encoding that its headers name, as requests does. Without one
+        the encoding is told from the first bytes, as for JSON (UTF-8, UTF-16 or UTF-32): requests would
+        guess it from the whole body. Bytes that cannot be decoded are replaced.
+        """
+        try:
+            return str(content, encoding or guess_json_utf(content) or 'utf-8', errors='replace')
+        except Exception:  # An encoding that Python does not know, or one that does not take these bytes
+            return str(content, 'utf-8', errors='replace')
+
+    @staticmethod
+    def _parse_body(text: str) -> dict:
+        """
+        Parses the body of an answer. A body that is not a JSON object becomes {'description': text}:
+        an HTML page of a proxy, or JSON of another kind. So does a body nested too deep: json may still
+        parse a nesting that str() cannot print.
+        """
+        try:
+            body = json.loads(text)
+            printed = str(body)
+        except (ValueError, RecursionError):
+            return {'description': text}
+
+        return body if isinstance(body, dict) else {'description': printed}
 
     @staticmethod
     def _close(response: requests.Response) -> None:

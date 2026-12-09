@@ -6,8 +6,8 @@ The whole stack runs: Telegram(...) -> TelegramRequests.post -> requests -> urll
 every request (path, headers, raw body, read time) and answers from a script of responses, 200 {"ok":true} by
 default. Nothing leaves the machine.
 
-The log lines of the package are printed by TelegramRequests._log without wrapping, so the checks compare whole
-lines of the captured output.
+The log lines of the package are printed by telegram.utils.log.log (TelegramRequests._log gives them to it)
+without wrapping, so the checks compare whole lines of the captured output.
 
 The file takes about 10 s: the 429 check waits retry_after + 2 s and the slow upload check about 5 s.
 The strict xfail checks document known defects: they fail while the defect is there.
@@ -83,6 +83,15 @@ class LocalServer(socketserver.ThreadingTCPServer):
         self.shutdown()
         self.server_close()
         self._thread.join(5)
+
+    def handle_error(self, request, client_address):
+        """
+        Leaves out the traceback of an answer that could not be written because the client had closed
+        the connection (an upload stopped by the time limit). The handler thread may get there after the test
+        has ended, and a traceback printed then becomes a warning of another test. Other errors are printed.
+        """
+        if not isinstance(sys.exc_info()[1], ConnectionError):
+            socketserver.ThreadingTCPServer.handle_error(self, request, client_address)
 
     def next_response(self):
         with self.lock:
