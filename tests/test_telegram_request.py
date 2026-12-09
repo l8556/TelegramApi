@@ -7,8 +7,10 @@ requests.post, time.sleep and time.monotonic are mocked: nothing goes to the net
 The few tests that need real sockets talk only to local servers on 127.0.0.1.
 
 The transport: post() builds the body itself, once: urlencoded, or multipart when there are files. It puts
-the body in a BytesIO and passes that as data with its Content-Type header, so requests sends it in blocks with
-a Content-Length, and the body tells after a failed attempt whether all of it was written to the socket. A request
+the body in a _Body, a stream over bytes and over the files on disk, which are read block by block while they
+are sent, and passes that as data with its Content-Type header. So requests sends it in blocks with
+a Content-Length, a big file is never held in memory, the body tells after a failed attempt whether all of it
+was written to the socket, and it stops an upload that runs past max_send_time. A request
 without fields and files has no body. Redirects are never followed (allow_redirects=False) and the answer is
 taken with stream=True: its status is seen before its body is read. The fake requests.post below checks this
 on every call.
@@ -30,6 +32,8 @@ import ssl
 import struct
 import sys
 import threading
+import tracemalloc
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, quote, urlsplit
 
 import pytest
@@ -137,7 +141,7 @@ class Sent:
 
 def check_transport(sent: Sent) -> None:
     """
-    The contract of post() with requests.post: no files=, no redirects, stream=True, and the body in a BytesIO
+    The contract of post() with requests.post: no files=, no redirects, stream=True, and the body in a _Body
     rewound to its start and sent with Content-Length: multipart when there are files, urlencoded otherwise.
     A request without fields and files has no body and no headers.
     """
@@ -586,7 +590,7 @@ def test_request_without_fields_and_files_has_no_body(make_requests, fake_post, 
 
 def test_field_values_reach_local_server_urlencoded(make_requests, real_network, local_server):
     """
-    Real requests and urllib3: the urlencoded BytesIO body goes out with Content-Length and its Content-Type.
+    Real requests and urllib3: the urlencoded body goes out with Content-Length and its Content-Type.
     """
     server = local_server((200, '{"ok": true, "result": {}}'))
     data = {'chat_id': CHAT_ID, 'text': 'Отчёт: a_b.docx & c=d\n100% +1 ✅', 'parse_mode': 'Markdown'}
@@ -712,7 +716,8 @@ def test_file_content_given_as_value_is_sent_as_is(make_requests, fake_post, val
 
 def test_body_reaches_local_server_whole_on_every_attempt(make_requests, real_network, local_server, tmp_path):
     """
-    Real requests and urllib3: the BytesIO body goes out with Content-Length (not chunked), in full on the retry.
+    Real requests and urllib3: the body with a file read from disk goes out with Content-Length (not chunked),
+    in full on the retry.
     """
     server = local_server((502, BAD_GATEWAY_HTML), (200, '{"ok": true, "result": []}'))
     content = bytes(range(256)) * 1024 + b'\r\n--\r\n'  # 256 KB: many 16 KB blocks
@@ -738,6 +743,534 @@ def test_body_reaches_local_server_whole_on_every_attempt(make_requests, real_ne
         Part('media', None, None, media.encode('utf-8')),
         Part('report_full.zip', 'report_full.zip', None, content),
     ]
+
+
+# Files on disk are read while they are sent: the body is the one requests builds, but it is not held in memory
+
+BOUNDARY = 'boundary-of-the-test-0123456789'
+BLOCK = 16384  # urllib3 reads the body in blocks of this size
+CSV = b'name,result\r\nfile.docx,passed\r\n'
+BINARY = bytes(range(256)) * 300 + b'\r\n--\r\n\r\n--'  # every byte value, 5 blocks, lines that look like multipart
+
+
+class DiskFile:
+    """
+    A file on disk as post() takes one: a binary file object with a file descriptor and seek(). It wraps
+    an open file, keeps the size asked by every read and calls before_read(size) first, which may move
+    the clock or raise.
+    """
+
+    def __init__(self, file, before_read=None):
+        self.file = file
+        self.name = file.name
+        self.before_read = before_read
+        self.reads = []
+
+    def fileno(self) -> int:
+        return self.file.fileno()
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset, whence=0):
+        return self.file.seek(offset, whence)
+
+    def tell(self):
+        return self.file.tell()
+
+    def read(self, size=-1):
+        self.reads.append(size)
+        if self.before_read:
+            self.before_read(size)
+        return self.file.read(size)
+
+
+class BlockPost:
+    """
+    Stands in for requests.post and takes the body the way urllib3 sends it: read(16384) until a read gives
+    nothing. It keeps the sizes of the blocks of every call, not the blocks. Call N returns answer N,
+    the last answer repeats. An error of a read leaves the call like it leaves requests.post.
+    """
+
+    def __init__(self, *answers):
+        self.answers = answers
+        self.blocks = []
+
+    def __call__(self, url, data=None, **kwargs):
+        sizes = []
+        self.blocks.append(sizes)
+
+        while True:
+            block = data.read(BLOCK)
+            assert len(block) <= BLOCK, 'a read gave more than was asked'
+            if not block:
+                return self.answers[min(len(self.blocks), len(self.answers)) - 1]
+            sizes.append(len(block))
+
+
+@pytest.fixture
+def block_post(monkeypatch):
+    def _install(*answers):
+        fake = BlockPost(*answers)
+        monkeypatch.setattr(tr_module.requests, 'post', fake)
+        return fake
+
+    return _install
+
+
+@pytest.fixture
+def fixed_boundary(monkeypatch):
+    """
+    requests takes a random multipart boundary from urllib3. With a fixed one, two bodies built from the same
+    input are the same bytes.
+    """
+    monkeypatch.setattr(urllib3.filepost, 'choose_boundary', lambda: BOUNDARY)
+
+
+def built_by_requests(data, files) -> tuple:
+    """
+    The body and the Content-Type that requests builds in memory for requests.post(data=data, files=files)
+    with every file at its start: what post() sent before it read the files from disk while sending.
+    """
+    TelegramRequests._rewind(files)
+    prepared = requests.Request('POST', 'http://127.0.0.1/', data=data, files=files).prepare()
+    body = prepared.body or b''
+    return body.encode('utf-8') if isinstance(body, str) else body, prepared.headers.get('Content-Type')
+
+
+def write(folder, name: str, content: bytes) -> str:
+    folder.mkdir(exist_ok=True)
+    path = folder / name
+    path.write_bytes(content)
+    return str(path)
+
+
+def opened(folder, stack, name: str, content: bytes, mode: str = 'rb', **kwargs):
+    """
+    Writes the file and opens it until the stack is closed.
+    """
+    return stack.enter_context(open(write(folder, name, content), mode, **kwargs))
+
+
+def files_on_disk(body) -> list:
+    """
+    The names of the files that the body reads from disk, in the order of the body. An empty one has no part.
+    """
+    return [part.name for part, _ in body._parts if isinstance(part, tr_module._FilePart)]
+
+
+def _left_in_the_middle(folder, stack):
+    file = opened(folder, stack, 'report.csv', CSV * 2000)
+    file.read(10)
+    return {'chat_id': CHAT_ID}, {'document': file}
+
+
+def _given_twice(folder, stack):
+    file = opened(folder, stack, 'twice.csv', CSV)
+    return {'chat_id': CHAT_ID}, {'first': file, 'second': ('copy.csv', file, 'text/csv')}
+
+
+BODY_INPUTS = [
+    pytest.param(
+        lambda folder, stack: ({'chat_id': CHAT_ID, 'text': 'Отчёт: a_b.docx & c=d\n100% +1 ✅', 'empty': ''}, None),
+        [], id='fields only'
+    ),
+    pytest.param(
+        lambda folder, stack: (
+            {'chat_id': CHAT_ID, 'caption': 'Отчёт *готов*', 'parse_mode': 'Markdown'},
+            {'document': opened(folder, stack, 'report.csv', CSV)}
+        ),
+        ['report.csv'], id='file object'
+    ),
+    pytest.param(
+        lambda folder, stack: ({'chat_id': CHAT_ID, 'media': '[{"type": "document", "media": "attach://a.csv"}]'}, {
+            'a.csv': opened(folder, stack, 'a.csv', CSV),
+            'b.zip': ('b.zip', opened(folder, stack, 'b.zip', BINARY)),
+            'c.log': ('c.log', opened(folder, stack, 'c.log', b'x2t: converted\n' * 5000), 'text/plain'),
+            'd.bin': ['d.bin', opened(folder, stack, 'd.bin', b'\x00\xff'), 'application/zip', {'X-Note': 'kept'}],
+        }),
+        ['a.csv', 'b.zip', 'c.log', 'd.bin'], id='several files in every form'
+    ),
+    pytest.param(
+        lambda folder, stack: ({'chat_id': CHAT_ID}, {
+            'first': opened(folder, stack, 'first.csv', CSV),
+            'raw': ('raw.bin', b'\x00raw\xffbytes'),
+            'text': ('text.txt', 'текст'),
+            'memory': ('memory.bin', io.BytesIO(BINARY), 'application/octet-stream'),
+            'last': ('last.csv', opened(folder, stack, 'last.csv', CSV * 3), 'text/csv'),
+        }),
+        ['first.csv', 'last.csv'], id='bytes, str and BytesIO between files'
+    ),
+    pytest.param(
+        lambda folder, stack: ({'chat_id': CHAT_ID}, {
+            'отчёт': opened(folder, stack, 'отчёт конвертации.csv', CSV),
+            'notes': ('заметки ✓ "final".txt', opened(folder, stack, 'notes.txt', 'Заметки ✓\n'.encode('utf-8'))),
+        }),
+        ['отчёт конвертации.csv', 'заметки ✓ "final".txt'], id='non-ASCII file names'
+    ),
+    pytest.param(
+        lambda folder, stack: ({'chat_id': CHAT_ID}, {
+            'empty': opened(folder, stack, 'empty.txt', b''),
+            'after': ('after.csv', opened(folder, stack, 'after.csv', CSV)),
+        }),
+        ['after.csv'], id='empty file before another file'
+    ),
+    pytest.param(
+        lambda folder, stack: ({'chat_id': CHAT_ID}, {'document': ('empty.txt', opened(folder, stack, 'e.txt', b''))}),
+        [], id='empty file only'
+    ),
+    pytest.param(_left_in_the_middle, ['report.csv'], id='file left in the middle'),
+    pytest.param(
+        lambda folder, stack: ([('chat_id', CHAT_ID), ('tags', ['a', 'b']), ('raw', b'\xff\x00')], [
+            ('files', opened(folder, stack, 'a.csv', CSV)),
+            ('files', ('b.csv', opened(folder, stack, 'b.csv', CSV * 2))),
+        ]),
+        ['a.csv', 'b.csv'], id='lists of pairs'
+    ),
+    pytest.param(
+        lambda folder, stack: ({'chat_id': CHAT_ID}, {
+            'document': opened(
+                folder, stack, 'text.csv', 'Отчёт\r\nстрока\r\n'.encode('utf-8'), mode='r', encoding='utf-8'
+            ),
+        }),
+        [], id='text file'
+    ),
+    pytest.param(
+        lambda folder, stack: ({'chat_id': CHAT_ID}, {
+            'document': opened(
+                folder, stack, 'tricky.bin',
+                f'--{BOUNDARY}\r\nContent-Disposition: form-data; name="x"\r\n\r\n'
+                f'<file 0 of the request 0123456789abcdef0123456789abcdef>\r\n--{BOUNDARY}--\r\n'.encode('ascii')
+            ),
+        }),
+        ['tricky.bin'], id='content that looks like a body'
+    ),
+    pytest.param(_given_twice, ['twice.csv'], id='file object given twice'),
+    pytest.param(
+        lambda folder, stack: ({'chat_id': CHAT_ID}, {
+            'skipped': None,
+            'named': ('none.txt', None),
+            'document': opened(folder, stack, 'report.csv', CSV),
+        }),
+        ['report.csv'], id='None in place of a file'
+    ),
+]
+
+
+@pytest.mark.parametrize('make_input, on_disk', BODY_INPUTS)
+def test_body_is_the_one_requests_builds_in_memory(tmp_path, fixed_boundary, make_input, on_disk):
+    with contextlib.ExitStack() as stack:
+        expected, content_type = built_by_requests(*make_input(tmp_path / 'reference', stack))
+        body, headers = TelegramRequests._encode_body(*make_input(tmp_path / 'sent', stack))
+
+        assert body.getvalue() == expected
+        assert body.len == len(expected)
+        assert headers == {'Content-Type': content_type}
+        assert files_on_disk(body) == on_disk
+
+
+@pytest.mark.parametrize('make_input, on_disk', BODY_INPUTS)
+def test_body_reaches_local_server_as_requests_builds_it(
+        make_requests, real_network, local_server, tmp_path, fixed_boundary, make_input, on_disk
+):
+    """
+    Real requests and urllib3: whatever the files are, the body goes out with Content-Length (not chunked),
+    and the server gets the bytes that requests.post(data=..., files=...) would send, on the retry as well.
+    """
+    server = local_server((502, BAD_GATEWAY_HTML), (200, '{"ok": true, "result": {}}'))
+    tg = make_requests(timeout=(5, 5))
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    with contextlib.ExitStack() as stack:
+        expected, content_type = built_by_requests(*make_input(tmp_path / 'reference', stack))
+        data, files = make_input(tmp_path / 'sent', stack)
+        assert tg.post('sendMediaGroup', data=data, files=files) is True
+
+    assert len(server.received) == 2
+    for received in server.received:
+        assert received.content_type == content_type
+        assert received.transfer_encoding is None
+        assert received.content_length == str(len(expected))
+        assert received.body == expected
+
+
+def test_file_on_disk_is_not_read_while_the_body_is_built(tmp_path):
+    """
+    Only the first byte is read, to find a file that cannot be read before any request is made.
+    """
+    with contextlib.ExitStack() as stack:
+        disk = DiskFile(opened(tmp_path, stack, 'big.zip', BINARY))
+
+        body, _ = TelegramRequests._encode_body({'chat_id': CHAT_ID}, {'document': disk})
+
+        assert files_on_disk(body) == ['big.zip']
+        assert body.len > len(BINARY)
+        assert disk.reads == [1]
+
+
+class PipeFile(DiskFile):
+    """
+    A file object with a file descriptor that cannot seek, like a pipe.
+    """
+
+    def seekable(self) -> bool:
+        return False
+
+
+class ProcFile(DiskFile):
+    """
+    Like a file of /proc on Linux: its size is 0, but a read gives its content.
+    """
+
+    def seek(self, offset, whence=0):
+        return self.file.seek(0 if whence == io.SEEK_END else offset)
+
+
+class NoEndFile(DiskFile):
+    """
+    A file object that says it can seek and fails to find its end.
+    """
+
+    def seek(self, offset, whence=0):
+        if whence == io.SEEK_END:
+            raise OSError(errno.ESPIPE, 'Illegal seek')
+        return self.file.seek(offset, whence)
+
+
+class NoTellFile(DiskFile):
+    """
+    A file object that finds its end and then fails to tell where it is.
+    """
+
+    def tell(self):
+        raise OSError(errno.ESPIPE, 'Illegal seek')
+
+
+class NoDescriptorFile(DiskFile):
+    fileno = None
+
+
+@pytest.mark.parametrize('wrap', [PipeFile, ProcFile, NoEndFile, NoTellFile, NoDescriptorFile])
+def test_file_whose_size_cannot_be_taken_is_read_into_memory_as_before(tmp_path, fixed_boundary, wrap):
+    with contextlib.ExitStack() as stack:
+        expected, content_type = built_by_requests(
+            {'chat_id': CHAT_ID}, {'document': opened(tmp_path / 'reference', stack, 'report.bin', BINARY)}
+        )
+        file = wrap(opened(tmp_path / 'sent', stack, 'report.bin', BINARY))
+        file.read(100)  # the caller left the file in the middle
+
+        body, headers = TelegramRequests._encode_body({'chat_id': CHAT_ID}, {'document': file})
+
+        assert files_on_disk(body) == []
+        assert body.getvalue() == expected
+        assert headers == {'Content-Type': content_type}
+        assert file.reads[-1] == -1, 'the file was not read whole by requests'
+
+
+def test_file_object_whose_read_gives_text_is_read_into_memory_as_before(tmp_path, fixed_boundary):
+    """
+    The size of a file opened as text is not the number of bytes that its text takes in the body.
+    """
+    content = 'Отчёт\r\nстрока\r\n'.encode('utf-8')
+
+    with contextlib.ExitStack() as stack:
+        expected, content_type = built_by_requests(
+            {}, {'document': opened(tmp_path / 'reference', stack, 'text.csv', content, mode='r', encoding='utf-8')}
+        )
+        file = DiskFile(opened(tmp_path / 'sent', stack, 'text.csv', content, mode='r', encoding='utf-8'))
+
+        body, headers = TelegramRequests._encode_body({}, {'document': file})
+
+        assert files_on_disk(body) == []
+        assert body.getvalue() == expected
+        assert 'Отчёт\nстрока\n'.encode('utf-8') in expected
+        assert headers == {'Content-Type': content_type}
+
+
+@pytest.mark.parametrize('make_files', [
+    pytest.param(lambda file: {'document': ('report.csv',)}, id='name without a file'),
+    pytest.param(lambda file: {'document': ('report.csv', file, 'text/csv', {}, 'extra')}, id='five values'),
+    pytest.param(lambda file: [('document', file, 'extra')], id='three values in place of a pair'),
+    pytest.param(lambda file: 'report.csv', id='str'),
+])
+def test_files_that_requests_does_not_take_are_refused_as_before(make_requests, fake_post, capsys, tmp_path, make_files):
+    """
+    post() looks through the files for the ones on disk, but what requests cannot take is left for requests
+    to refuse: the line has the error of requests.
+    """
+    post = fake_post(response(200))
+
+    with contextlib.ExitStack() as stack:
+        with pytest.raises(ValueError) as refused:
+            built_by_requests({'chat_id': CHAT_ID}, make_files(opened(tmp_path / 'reference', stack, 'report.csv', CSV)))
+
+        files = make_files(opened(tmp_path / 'sent', stack, 'report.csv', CSV))
+        assert make_requests().post('sendDocument', data={'chat_id': CHAT_ID}, files=files) is False
+
+    assert post.calls == []
+    lines = output_lines(capsys)
+    assert len(lines) == 1, lines
+    assert lines[0].startswith("|WARNING| Unable to prepare 'sendDocument'"), lines
+    assert lines[0].endswith(f": ValueError: {refused.value}"), lines
+
+
+def test_place_of_a_file_that_is_not_found_in_the_body_returns_false_without_request(
+        make_requests, fake_post, monkeypatch, capsys, tmp_path
+):
+    """
+    requests is given a marker in place of a file on disk. A body that comes back without the marker cannot be
+    put together: nothing is sent.
+    """
+    post = fake_post(response(200))
+    monkeypatch.setattr(
+        requests.PreparedRequest, 'prepare_body', lambda self, data, files: setattr(self, 'body', b'no marker here')
+    )
+
+    with open(write(tmp_path, 'report.csv', CSV), 'rb') as file:
+        assert make_requests().post('sendDocument', data={'chat_id': CHAT_ID}, files={'document': file}) is False
+
+    assert post.calls == []
+    assert output_lines(capsys) == [
+        "|WARNING| Unable to prepare 'sendDocument' with files: report.csv: ValueError: the place of the file "
+        "report.csv was not found in the request body"
+    ]
+
+
+def test_file_on_disk_that_cannot_be_read_returns_false_without_request(make_requests, fake_post, capsys, tmp_path):
+    def fail(size):
+        raise OSError(errno.EIO, 'Input/output error')
+
+    post = fake_post(response(200))
+
+    with open(write(tmp_path, 'report.csv', CSV), 'rb') as file:
+        files = {'document': DiskFile(file, before_read=fail)}
+        assert make_requests().post('sendDocument', data={'chat_id': CHAT_ID}, files=files) is False
+
+    assert post.calls == []
+    assert output_lines(capsys) == [
+        "|WARNING| Unable to prepare 'sendDocument' with files: report.csv: OSError: [Errno 5] Input/output error"
+    ]
+
+
+def test_big_file_is_read_from_disk_in_blocks_on_every_attempt(make_requests, block_post, tmp_path):
+    """
+    No read of the body gives more than was asked, and no read of the file asks for more than one block:
+    the file is never read whole, on the first attempt or on the retry.
+    """
+    size = 5 * 1024 * 1024 + 123
+    post = block_post(response(502, text=BAD_GATEWAY_HTML), response(200))
+
+    with open(write(tmp_path, 'big.zip', os.urandom(size)), 'rb') as file:
+        disk = DiskFile(file)
+        assert make_requests().post('sendDocument', data={'chat_id': CHAT_ID}, files={'document': disk}) is True
+
+    assert len(post.blocks) == 2
+    assert post.blocks[0] == post.blocks[1]
+    assert sum(post.blocks[0]) > size
+    assert set(post.blocks[0][:-1]) == {BLOCK}
+    assert disk.reads[0] == 1
+    assert max(disk.reads) <= BLOCK
+    assert sum(disk.reads[1:]) == 2 * size
+
+
+def test_sending_a_big_file_does_not_hold_it_in_memory(make_requests, block_post, tmp_path):
+    """
+    The memory that post() takes for an 8 MB file stays far below the size of the file. Built in memory,
+    the body took twice the size of the file.
+    """
+    size = 8 * 1024 * 1024
+    post = block_post(response(200))
+    tg = make_requests()
+    tracing = tracemalloc.is_tracing()
+
+    with open(write(tmp_path, 'big.zip', bytes(size)), 'rb') as file:
+        if not tracing:
+            tracemalloc.start()
+        try:
+            before = tracemalloc.get_traced_memory()[0]
+            tracemalloc.reset_peak()
+            result = tg.post('sendDocument', data={'chat_id': CHAT_ID}, files={'document': file})
+            peak = tracemalloc.get_traced_memory()[1] - before
+        finally:
+            if not tracing:
+                tracemalloc.stop()
+
+    assert result is True
+    assert sum(post.blocks[0]) > size
+    assert peak < size // 16, f"post() took {peak} bytes of memory for a file of {size} bytes"
+
+
+def test_file_that_became_shorter_fails_every_attempt_like_an_upload_that_broke_off(
+        make_requests, block_post, clock, capsys, tmp_path
+):
+    """
+    The length of the body was announced with the size the file had: a shorter file cannot fill it, and
+    the attempt fails before the request is complete. Telegram cannot have accepted it, so it is retried.
+    """
+    path = write(tmp_path, 'x2t.log', b'x' * 50000)
+    post = block_post(response(200))
+
+    def cut(size):
+        if size > 1:
+            os.truncate(path, 20000)
+
+    with open(path, 'rb', buffering=0) as file:  # no buffer: a read never gives bytes that the file has lost
+        files = {'document': DiskFile(file, before_read=cut)}
+        tg = make_requests(max_request_attempts=3, interval=2)
+        assert tg.post('sendDocument', data={'chat_id': CHAT_ID}, files=files) is False
+
+    assert len(post.blocks) == 3
+    assert all(sum(sizes) < 20000 for sizes in post.blocks)
+    assert clock.sleeps == [2, 2]
+    error = 'OSError: The file x2t.log ended after 20000 bytes, it had 50000 bytes when the request was prepared'
+    lines = output_lines(capsys)
+    assert lines[:3] == [
+        f"|WARNING| Attempt {number}/3 to send 'sendDocument' with files: x2t.log failed: {error}"
+        for number in (1, 2, 3)
+    ]
+    assert lines[3:] == [f"|WARNING| Telegram send failed after 3 attempts / 4 s: {error}"]
+
+
+def test_bytes_added_to_a_file_after_the_body_was_built_are_not_sent(make_requests, fake_post, tmp_path):
+    """
+    A log that is still being written: the request has the bytes the file had when the body was built.
+    """
+    content = b'x2t: converted\n' * 4000
+    path = write(tmp_path, 'x2t.log', content)
+
+    def grow(url, kwargs):
+        with open(path, 'ab') as log:
+            log.write(b'written later\n' * 4000)
+        return response(502, text=BAD_GATEWAY_HTML)
+
+    post = fake_post(grow, grow, response(200))
+
+    with open(path, 'rb') as file:
+        assert make_requests().post('sendDocument', data={'chat_id': CHAT_ID}, files={'document': file}) is True
+
+    assert len(post.calls) == 3
+    assert len({sent.body for sent in post.sent}) == 1
+    assert sent_parts(post.sent[2]) == [
+        Part('chat_id', None, None, CHAT_ID.encode('ascii')),
+        Part('document', 'x2t.log', None, content),
+    ]
+
+
+@pytest.mark.parametrize('error', [KeyboardInterrupt(), SystemExit(1)], ids=['KeyboardInterrupt', 'SystemExit'])
+def test_interrupt_while_a_file_is_read_reaches_the_caller(make_requests, block_post, tmp_path, error):
+    def interrupt(size):
+        if size > 1:
+            raise error
+
+    post = block_post(response(200))
+
+    with open(write(tmp_path, 'report.csv', CSV), 'rb') as file:
+        with pytest.raises(type(error)):
+            make_requests().post(
+                'sendDocument', data={'chat_id': CHAT_ID}, files={'document': DiskFile(file, before_read=interrupt)}
+            )
+
+    assert len(post.blocks) == 1
 
 
 # Files that cannot be read: no request, no exception
@@ -911,6 +1444,117 @@ def test_pause_between_attempts_does_not_cross_deadline(make_requests, fake_post
     assert len(post.calls) == 2
     assert clock.sleeps == [50]
     assert clock.now - start <= 60
+
+
+# The deadline during an upload: the body hands out no block after it
+
+def uploading(clock, seconds_per_block: float):
+    """
+    An outcome of the fake requests.post: the body is read the way urllib3 sends it, block by block, and every
+    block takes the given time to write. Then a 200 comes. An error of a read leaves the fake like it leaves
+    requests.post.
+    """
+    def _upload(url, kwargs):
+        body = kwargs['data']
+        body.seek(0)
+
+        while body.read(BLOCK):
+            clock.now += seconds_per_block
+
+        return response(200)
+
+    return _upload
+
+
+@pytest.mark.parametrize('on_disk', [False, True], ids=['fields', 'file on disk'])
+def test_upload_that_is_not_finished_when_max_send_time_has_passed_is_stopped(
+        make_requests, fake_post, clock, capsys, tmp_path, on_disk
+):
+    """
+    Every block takes 10 s, well within the socket timeout: only the time limit of post() can stop this upload.
+    The blocks leave at 0, 10, 20 and 30 s, and at 40 s the limit of 35 s has passed.
+    """
+    post = fake_post(uploading(clock, 10))
+    tg = make_requests(max_request_attempts=5, interval=1, max_send_time=35)
+
+    with contextlib.ExitStack() as stack:
+        if on_disk:
+            data, files = {'chat_id': CHAT_ID}, {'document': opened(tmp_path, stack, 'big.zip', b'z' * 200000)}
+        else:
+            data, files = {'chat_id': CHAT_ID, 'text': 'x' * 100000}, None
+
+        assert tg.post('sendDocument', data=data, files=files) is False
+
+    assert len(post.calls) == 1
+    assert clock.sleeps == []
+    target = "'sendDocument' with files: big.zip" if on_disk else "'sendDocument'"
+    stopped = (
+        f"the upload was stopped by the time limit (max_send_time is 35 s) "
+        f"at 65,536 of {len(post.sent[0].body):,} bytes"
+    )
+    assert output_lines(capsys) == [
+        f"|WARNING| Attempt 1/5 to send {target} failed: {stopped}",
+        f"|WARNING| Telegram send failed after 1 attempts / 40 s: {stopped}",
+    ]
+
+
+def test_upload_of_a_retry_is_stopped_by_max_send_time_too(make_requests, fake_post, clock, capsys):
+    """
+    The time limit is one for the call: the retry starts at 5 s, its blocks leave at 5, 15 and 25 s,
+    and at 35 s the limit of 30 s has passed.
+    """
+    post = fake_post(not_sent(requests.exceptions.ConnectionError('Connection refused')), uploading(clock, 10))
+    tg = make_requests(max_request_attempts=5, interval=5, max_send_time=30)
+
+    assert tg.post('sendMessage', data={'chat_id': CHAT_ID, 'text': 'x' * 100000}) is False
+
+    assert len(post.calls) == 2
+    assert clock.sleeps == [5]
+    lines = output_lines(capsys)
+    assert len(lines) == 3, lines
+    stopped = 'the upload was stopped by the time limit (max_send_time is 30 s) at 49,152 of '
+    assert lines[1].startswith(f"|WARNING| Attempt 2/5 to send 'sendMessage' failed: {stopped}"), lines
+    assert lines[2].startswith(f"|WARNING| Telegram send failed after 2 attempts / 35 s: {stopped}"), lines
+
+
+def test_upload_whose_last_block_leaves_before_max_send_time_is_not_stopped(make_requests, fake_post, clock, capsys):
+    """
+    The three blocks leave at 0, 10 and 20 s. The read that finds the end of the body comes at 30 s, after
+    the limit of 25 s: the request was sent in full by then, and its answer is taken.
+    """
+    post = fake_post(uploading(clock, 10))
+    data = {'chat_id': CHAT_ID, 'text': 'x' * 40000}
+
+    assert make_requests(max_send_time=25).post('sendMessage', data=data) is True
+
+    assert len(post.calls) == 1
+    assert 2 * BLOCK < len(post.sent[0].body) <= 3 * BLOCK
+    assert output_lines(capsys) == []
+
+
+def test_upload_stopped_by_max_send_time_after_a_lost_answer_keeps_the_note_of_it(
+        make_requests, fake_post, clock, capsys
+):
+    """
+    The first attempt was sent in full and got no answer, the upload of the second one is stopped:
+    the last line still says that the message may have been delivered.
+    """
+    post = fake_post(requests.exceptions.ReadTimeout('Read timed out.'), uploading(clock, 10))
+    tg = make_requests(max_request_attempts=5, interval=5, max_send_time=30)
+
+    assert tg.post('sendMessage', data={'chat_id': CHAT_ID, 'text': 'x' * 100000}) is False
+
+    assert len(post.calls) == 2
+    lines = output_lines(capsys)
+    assert len(lines) == 3, lines
+    assert lines[0].endswith(SENT_IN_FULL), lines
+    assert 'the upload was stopped by the time limit (max_send_time is 30 s) at 49,152 of ' in lines[1], lines
+    assert lines[2].startswith(
+        '|WARNING| Telegram send was not confirmed after 2 attempts / 35 s: the upload was stopped by the time limit'
+    ), lines
+    assert lines[2].endswith(
+        '. Attempts that sent the request in full and got no answer: 1, the message may have been delivered'
+    ), lines
 
 
 # 5. 429 with retry_after
@@ -2324,6 +2968,260 @@ def test_body_is_in_flight_from_a_block_to_the_next_read():
     assert body.in_flight is False
 
 
+# The body: a stream over bytes kept in memory and files read from disk
+
+@pytest.mark.parametrize('block', [1, 7, 4096, BLOCK, 10 ** 6, -1, None])
+def test_body_hands_out_its_parts_in_order_in_blocks_of_the_size_asked(tmp_path, block):
+    first, second = bytes(range(256)) * 40, b'second file\r\n' * 1000
+    expected = b'--head\r\n' + first + b'\r\n--middle\r\n' + second + b'\r\n--tail--\r\n'
+
+    with contextlib.ExitStack() as stack:
+        body = tr_module._Body(
+            b'--head\r\n',
+            tr_module._FilePart(opened(tmp_path, stack, 'first.bin', first), len(first), 'first.bin'),
+            b'',
+            b'\r\n--middle\r\n',
+            tr_module._FilePart(opened(tmp_path, stack, 'empty.bin', b''), 0, 'empty.bin'),
+            tr_module._FilePart(opened(tmp_path, stack, 'second.bin', second), len(second), 'second.bin'),
+            b'\r\n--tail--\r\n',
+        )
+        assert body.len == len(expected)
+        blocks = []
+
+        while body.tell() < len(expected):
+            left = len(expected) - body.tell()
+            blocks.append(body.read(block))
+            assert len(blocks[-1]) == (left if block is None or block < 0 else min(block, left))
+            assert body.tell() == len(expected) - left + len(blocks[-1])
+
+        assert b''.join(blocks) == expected
+        assert body.read(block) == b''
+        assert body.tell() == len(expected)
+        assert body.getvalue() == expected
+
+
+def test_body_gives_requests_its_length_without_reading_its_files(tmp_path):
+    """
+    requests takes the length of a stream from its len attribute and its position: the body is sent with
+    Content-Length, not chunked, and nothing is read to learn the length.
+    """
+    with contextlib.ExitStack() as stack:
+        disk = DiskFile(opened(tmp_path, stack, 'report.bin', BINARY))
+        body = tr_module._Body(b'head', tr_module._FilePart(disk, len(BINARY), 'report.bin'), b'tail')
+        size = len(BINARY) + 8
+
+        assert body.len == size
+        assert requests.utils.super_len(body) == size
+        prepared = requests.Request('POST', 'http://127.0.0.1/', data=body).prepare()
+        assert prepared.body is body
+        assert prepared.headers['Content-Length'] == str(size)
+        assert 'Transfer-Encoding' not in prepared.headers
+        assert disk.reads == []
+
+        body.read(10)
+        assert requests.utils.super_len(body) == size - 10
+        assert disk.reads == [6]
+
+
+def test_body_seek_and_tell():
+    body = tr_module._Body(b'01234', b'56789')
+
+    assert (body.readable(), body.seekable(), body.writable()) == (True, True, False)
+    assert body.seek(4) == 4
+    assert body.read(2) == b'45'
+    assert body.seek(-3, io.SEEK_CUR) == 3
+    assert body.tell() == 3
+    assert body.seek(-2, io.SEEK_END) == 8
+    assert body.read() == b'89'
+    assert body.seek(0, io.SEEK_END) == 10
+    assert body.seek(15) == 15
+    assert body.read(5) == b''
+    assert body.tell() == 15
+
+    for arguments in [(-1,), (-11, io.SEEK_END), (0, 3)]:
+        with pytest.raises(ValueError):
+            body.seek(*arguments)
+
+    assert body.tell() == 15
+    assert body.seek(0) == 0
+    assert body.read() == b'0123456789'
+
+
+def test_body_without_parts_is_empty():
+    body = tr_module._Body()
+
+    assert body.len == 0
+    assert body.read() == b''
+    assert body.read(BLOCK) == b''
+    assert body.getvalue() == b''
+    assert body.in_flight is False
+
+
+def test_getvalue_leaves_the_position_in_flight_and_the_time_limit_alone(clock, tmp_path):
+    with contextlib.ExitStack() as stack:
+        file = opened(tmp_path, stack, 'report.bin', BINARY)
+        body = tr_module._Body(b'head', tr_module._FilePart(file, len(BINARY), 'report.bin'))
+        body.deadline = clock.now + 10
+        body.read(100)
+        clock.now += 60
+
+        assert body.getvalue() == b'head' + BINARY
+        assert (body.tell(), body.in_flight, body.expired) == (100, True, False)
+
+
+def test_body_reads_a_file_at_its_own_place_wherever_the_file_was_left(tmp_path):
+    with contextlib.ExitStack() as stack:
+        file = opened(tmp_path, stack, 'report.bin', BINARY)
+        body = tr_module._Body(b'head', tr_module._FilePart(file, len(BINARY), 'report.bin'))
+        start = body.read(1004)
+        file.seek(7)
+        file.read(30000)
+
+        assert start + body.read() == b'head' + BINARY
+
+        body.seek(0)
+        assert body.read() == b'head' + BINARY
+
+
+def test_body_file_that_became_shorter_raises_os_error(tmp_path):
+    path = write(tmp_path, 'x2t.log', BINARY)
+
+    with open(path, 'rb', buffering=0) as file:  # no buffer: a read never gives bytes that the file has lost
+        body = tr_module._Body(b'head', tr_module._FilePart(file, len(BINARY), 'x2t.log'), b'tail')
+        assert body.read(BLOCK) == (b'head' + BINARY)[:BLOCK]
+        os.truncate(path, 40000)
+        assert body.read(BLOCK) == BINARY[BLOCK - 4:2 * BLOCK - 4]
+
+        with pytest.raises(OSError) as raised:
+            body.read(BLOCK)  # the file has 7236 bytes of the 16384
+
+        assert type(raised.value) is OSError
+        assert raised.value.errno is None
+        assert str(raised.value) == (
+            f"The file x2t.log ended after 40000 bytes, it had {len(BINARY)} bytes when the request was prepared"
+        )
+        assert (body.tell(), body.in_flight) == (2 * BLOCK, False)
+
+
+def test_body_does_not_read_a_file_beyond_the_size_it_was_built_with(tmp_path):
+    with contextlib.ExitStack() as stack:
+        disk = DiskFile(opened(tmp_path, stack, 'x2t.log', BINARY))
+        body = tr_module._Body(b'head', tr_module._FilePart(disk, 20000, 'x2t.log'), b'tail')
+
+        assert body.len == 20008
+        assert b''.join(iter(lambda: body.read(BLOCK), b'')) == b'head' + BINARY[:20000] + b'tail'
+        assert disk.reads == [BLOCK - 4, 20000 - (BLOCK - 4)]
+
+
+@pytest.mark.parametrize('error', [
+    ConnectionResetError(errno.ECONNRESET, 'Connection reset by peer'),
+    BrokenPipeError(errno.EPIPE, 'Broken pipe'),
+    PermissionError(errno.EACCES, 'Permission denied'),
+    ValueError('read of closed file'),
+    MemoryError(),
+], ids=lambda error: type(error).__name__)
+def test_error_of_a_file_read_becomes_os_error_without_errno(tmp_path, error):
+    """
+    urllib3 takes a reset or a broken pipe that is raised while a request is sent for an error of the connection
+    and goes on to wait for the answer. An error that is not an OSError would leave post().
+    """
+    def fail(size):
+        raise error
+
+    with contextlib.ExitStack() as stack:
+        disk = DiskFile(opened(tmp_path, stack, 'report.bin', BINARY), before_read=fail)
+        body = tr_module._Body(b'head', tr_module._FilePart(disk, len(BINARY), 'report.bin'))
+        assert body.read(4) == b'head'
+
+        with pytest.raises(OSError) as raised:
+            body.read(BLOCK)
+
+    assert type(raised.value) is OSError
+    assert raised.value.errno is None
+    assert raised.value.__cause__ is error
+    assert str(raised.value) == f"Unable to read the file report.bin: {type(error).__name__}: {error}"
+    assert (body.tell(), body.in_flight) == (4, False)
+
+
+@pytest.mark.parametrize('result', ['text', None, b''], ids=['str', 'None', 'nothing'])
+def test_file_read_that_gives_no_bytes_raises_os_error(result):
+    file = SimpleNamespace(seek=lambda offset: offset, read=lambda size: result)
+    body = tr_module._Body(tr_module._FilePart(file, 100, 'report.bin'))
+
+    with pytest.raises(OSError) as raised:
+        body.read(BLOCK)
+
+    assert raised.value.errno is None
+    assert 'report.bin' in str(raised.value)
+    assert body.tell() == 0
+
+
+def test_file_read_that_gives_more_than_was_asked_is_cut():
+    file = SimpleNamespace(seek=lambda offset: offset, read=lambda size: b'x' * (size + 50))
+    body = tr_module._Body(b'head', tr_module._FilePart(file, 100, 'report.bin'), b'tail')
+
+    assert body.read(54) == b'head' + b'x' * 50
+    assert body.read() == b'x' * 50 + b'tail'
+
+
+def test_body_hands_out_no_block_once_the_deadline_has_passed(clock):
+    body = tr_module._Body(b'x' * 40000)
+    body.deadline = clock.now + 10
+    clock.now = body.deadline - 0.5
+    assert len(body.read(BLOCK)) == BLOCK
+
+    clock.now = body.deadline
+    with pytest.raises(TimeoutError) as raised:
+        body.read(BLOCK)
+
+    assert raised.value.errno is None  # with the errno of a reset urllib3 would go on to wait for the answer
+    assert (body.expired, body.in_flight, body.tell()) == (True, False, BLOCK)
+
+    with pytest.raises(TimeoutError):
+        body.readinto(bytearray(100))
+
+    with pytest.raises(TimeoutError):
+        body.read()
+
+    assert body.tell() == BLOCK
+
+
+def test_body_read_that_only_finds_the_end_never_raises(clock):
+    """
+    All of the request was written when the last block was followed by another read: stopping the upload
+    there would turn a request that was sent into a failed one.
+    """
+    body = tr_module._Body(b'x' * 100)
+    body.deadline = clock.now + 10
+    assert len(body.read(BLOCK)) == 100
+
+    clock.now += 1000
+    assert body.read(BLOCK) == b''
+    assert body.read() == b''
+    assert body.readinto(bytearray(100)) == 0
+    assert (body.expired, body.in_flight, body.tell()) == (False, False, 100)
+
+    body.seek(0)
+    assert body.read(0) == b''  # nothing is asked for: nothing is refused
+    assert body.expired is False
+
+
+def test_body_without_a_deadline_is_never_stopped(clock):
+    body = tr_module._Body(b'x' * 100)
+    clock.now += 10 ** 9
+
+    assert body.deadline is None
+    assert body.read() == b'x' * 100
+    assert body.expired is False
+
+
+def test_post_gives_the_body_its_deadline(make_requests, fake_post, clock):
+    post = fake_post(response(200))
+
+    assert make_requests(max_send_time=77).post('sendMessage', data=MESSAGE) is True
+    assert post.sent[0].data.deadline == clock.now + 77
+
+
 def test_body_read_to_its_end_in_another_way_counts_as_sent_in_full(make_requests, fake_post):
     """
     If the body is taken without read(), its position is all that is known: at the end it counts as sent,
@@ -2852,6 +3750,113 @@ def test_last_block_that_is_not_written_is_not_a_lost_answer(
     out = output(capsys)
     assert flat('Telegram send failed after 3 attempts') in out
     assert flat('may have been delivered') not in out
+
+
+def test_file_on_disk_that_gets_no_answer_counts_as_sent_in_full(
+        make_requests, real_network, raw_server, capsys, tmp_path
+):
+    """
+    Real requests and urllib3: a body with a file read from disk is read to its end, and then once more
+    for the block after the last one. So it tells that it was sent in full, like a body kept in memory.
+    """
+    server = raw_server(SILENCE)
+    tg = make_requests(timeout=(5, 5), max_request_attempts=5)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    with open(write(tmp_path, 'report.bin', BINARY), 'rb') as file:
+        assert tg.post('sendDocument', data=MESSAGE, files={'document': file}) is False
+
+    assert len(server.requests) == 2
+    for head, body in server.requests:
+        assert len(body) == int(re.search(rb'(?i)content-length: *(\d+)', head).group(1))
+        assert BINARY in body
+    assert server.requests[0][1] == server.requests[1][1]
+    out = output(capsys)
+    assert flat('Telegram send was not confirmed after 2 attempts') in out
+    assert out.count(flat(SENT_IN_FULL)) == 2
+
+
+def test_upload_of_a_file_on_disk_reset_by_the_server_is_not_a_lost_answer(
+        make_requests, real_network, raw_server, capsys, tmp_path
+):
+    """
+    Real requests and urllib3: like test_upload_reset_by_the_server_is_not_a_lost_answer, with the 8 MB read
+    from disk while they are uploaded.
+    """
+    server = raw_server(RESET, rcvbuf=16 * 1024)
+    tg = make_requests(timeout=(5, 5), max_request_attempts=3, unconfirmed_retries=0)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    with open(write(tmp_path, 'big.bin', bytes(range(256)) * 4 * 8192), 'rb') as file:
+        assert tg.post('sendDocument', data=MESSAGE, files={'document': file}) is False
+
+    assert len(server.requests) == 3
+    out = output(capsys)
+    assert flat('Telegram send failed after 3 attempts') in out
+    assert flat('may have been delivered') not in out
+
+
+def test_upload_past_max_send_time_is_stopped_on_real_sockets(
+        make_requests, real_network, raw_server, clock, capsys, tmp_path
+):
+    """
+    Real requests and urllib3: every read of the file takes 10 s on the clock of the test. Three blocks leave
+    at 0, 10 and 20 s; at 30 s the body refuses the next one. urllib3 closes the connection, requests raises
+    a ConnectionError, and post() names the time limit and makes no other attempt.
+    """
+    server = raw_server(SILENCE)
+    tg = make_requests(timeout=(5, 5), max_request_attempts=3, max_send_time=30)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    def tick(size):
+        if size > 1:
+            clock.now += 10
+
+    with open(write(tmp_path, 'big.zip', os.urandom(400000)), 'rb') as file:
+        files = {'document': DiskFile(file, before_read=tick)}
+        assert tg.post('sendDocument', data={'chat_id': CHAT_ID}, files=files) is False
+
+    assert wait_for(lambda: len(server.requests) == 1), server.requests
+    head, body = server.requests[0]
+    length = int(re.search(rb'(?i)content-length: *(\d+)', head).group(1))
+    assert length > 400000
+    assert len(body) == 3 * BLOCK
+    stopped = f"the upload was stopped by the time limit (max_send_time is 30 s) at 49,152 of {length:,} bytes"
+    assert output_lines(capsys) == [
+        f"|WARNING| Attempt 1/3 to send 'sendDocument' with files: big.zip failed: {stopped}",
+        f"|WARNING| Telegram send failed after 1 attempts / 30 s: {stopped}",
+    ]
+    assert len(server.requests) == 1
+
+
+def test_error_of_a_file_read_that_looks_like_a_reset_fails_the_attempt_at_once(
+        make_requests, real_network, raw_server, capsys, tmp_path
+):
+    """
+    Real requests and urllib3: urllib3 goes on to read the answer when a ConnectionResetError is raised while
+    it sends the request. Raised by a read of the file, it would make the attempt wait for an answer to a request
+    that was not sent in full, until the read timeout. The body raises an OSError without errno instead.
+    """
+    server = raw_server(SILENCE)
+    tg = make_requests(timeout=(5, 5), max_request_attempts=1)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+    reads = []
+
+    def fail(size):
+        reads.append(size)
+        if len(reads) > 3:
+            raise ConnectionResetError(errno.ECONNRESET, 'Connection reset by peer')
+
+    with open(write(tmp_path, 'big.zip', os.urandom(400000)), 'rb') as file:
+        files = {'document': DiskFile(file, before_read=fail)}
+        assert tg.post('sendDocument', data={'chat_id': CHAT_ID}, files=files) is False
+
+    lines = output_lines(capsys)
+    assert len(lines) == 2, lines
+    assert 'Unable to read the file big.zip: ConnectionResetError: ' in lines[0], lines
+    assert 'Connection aborted.' in lines[0], lines
+    assert 'Read timed out' not in lines[0], lines
+    assert lines[1].startswith('|WARNING| Telegram send failed after 1 attempts / '), lines
 
 
 OK_ANSWER = b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{"ok":true}'

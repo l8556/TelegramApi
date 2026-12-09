@@ -289,11 +289,11 @@ def fake_http(monkeypatch, *results):
     """
     Replaces requests.post used by TelegramRequests. Results: FakeResponse or exception instances, the last repeats.
 
-    A call takes data=BytesIO with an urlencoded body, or a multipart one when there are files, and its
-    Content-Type header. It must pass allow_redirects=False (the Bot API never redirects, and requests follows
-    redirects by default) and stream=True (the status of the answer is seen before its body is read).
-    Every call is recorded with the fields and files decoded from its body and the position of the BytesIO
-    at the moment of the call. The body is read like requests reads one that reaches the server: to the end,
+    A call takes as data the stream of the body (_Body): an urlencoded body, or a multipart one when there are
+    files, and its Content-Type header. It must pass allow_redirects=False (the Bot API never redirects, and
+    requests follows redirects by default) and stream=True (the status of the answer is seen before its body
+    is read). Every call is recorded with the fields and files decoded from its body and the position of
+    the stream at the moment of the call. The body is read like requests reads one that reaches the server: to the end,
     and then once more for the block after the last one. An error of a connect (CONNECT_ERRORS) is raised
     with nothing sent.
     """
@@ -306,7 +306,7 @@ def fake_http(monkeypatch, *results):
             allow_redirects
         )
         assert stream is True, 'requests.post reads the body of the answer before post() sees its status'
-        assert isinstance(data, io.BytesIO), 'unexpected body {!r}, headers {!r}'.format(data, headers)
+        assert isinstance(data, request_module._Body), 'unexpected body {!r}, headers {!r}'.format(data, headers)
         call = SimpleNamespace(
             url=url, data=data, headers=headers, proxies=proxies, timeout=timeout, allow_redirects=allow_redirects,
             position=data.tell()

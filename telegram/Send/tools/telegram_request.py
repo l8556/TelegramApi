@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
+import bisect
 import builtins
 import io
 import math
 import re
 import sys
 import time
+import uuid
 from functools import wraps
 from http.client import HTTPException
 from os.path import basename
@@ -14,7 +16,7 @@ from urllib.request import getproxies
 
 import requests
 from requests.exceptions import RequestException
-from requests.utils import get_environ_proxies, select_proxy
+from requests.utils import get_environ_proxies, guess_filename, select_proxy, to_key_val_list
 from rich.console import Console
 from rich.text import Text
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
@@ -42,24 +44,176 @@ MAX_SOCKET_TIMEOUT = (2 ** 31 - 1) // 1000
 MIN_SECRET_LENGTH = 8
 
 
-class _Body(io.BytesIO):
+class _FilePart:
     """
-    The body of a request. It tells whether the whole of it was written to the socket.
+    A file of a request body that is read from disk while the body is sent, not before.
 
-    requests reads a block, writes it to the socket and only then reads the next one. Until that next read
-    the write of the block may still fail: in_flight is True. The read that finds nothing left means that
-    every block was written. A body read in another way counts as written once its end is reached.
+    :param file: Binary file object with seek() and read().
+    :param size: How many bytes of the file belong to the body, counted from its start.
+    :param name: Name of the file for error texts.
+    """
+
+    def __init__(self, file, size: int, name: str):
+        self.file = file
+        self.size = size
+        self.name = name
+
+    def read(self, offset: int, size: int) -> bytes:
+        """
+        Reads at most `size` bytes of the file at `offset`. The file is moved there first, so it does not
+        matter where the last read or the caller left it.
+
+        :raises OSError: If the file cannot be read or has no bytes at the offset. The error has no errno:
+            urllib3 takes some errnos of an error raised while a request is sent (a reset, a broken pipe)
+            for an error of the connection and goes on to wait for the answer.
+        """
+        try:
+            self.file.seek(offset)
+            block = bytes(self.file.read(size))[:size]
+        except Exception as e:
+            raise OSError(f"Unable to read the file {self.name}: {type(e).__name__}: {e}") from e
+
+        if not block:
+            raise OSError(
+                f"The file {self.name} ended after {offset} bytes, it had {self.size} bytes when the request "
+                f"was prepared"
+            )
+
+        return block
+
+
+class _Body(io.BufferedIOBase):
+    """
+    The body of a request: a read-only stream over its parts. A part is bytes kept in memory or a _FilePart,
+    a file that is read from disk block by block as the body is read, so a big file is never held in memory.
+    The length is fixed when the body is built (the attribute `len`, where requests looks for the length of
+    a stream): the body is sent with Content-Length, and seek(0) starts it again for the next attempt.
+
+    The body tells whether the whole of it was written to the socket. requests reads a block, writes it to
+    the socket and only then reads the next one. Until that next read the write of the block may still fail:
+    in_flight is True. The read that finds nothing left means that every block was written. A body read
+    in another way counts as written once its end is reached.
+
+    The body also keeps the time limit of the upload. Once `deadline` (a time.monotonic() value, None for
+    no limit) has passed, handing out more bytes raises TimeoutError and sets `expired`. The read that only
+    finds the end of the body never raises: all of the request was written by then.
+
+    :param parts: The parts in the order of the body: bytes and _FilePart objects.
     """
     in_flight = False
+    expired = False
+    deadline = None
 
-    def read(self, *args) -> bytes:
-        block = super().read(*args)
+    def __init__(self, *parts):
+        super().__init__()
+        self.len = 0
+        self._parts = []
+        self._starts = []
+        self._position = 0
+
+        for part in parts:
+            size = part.size if isinstance(part, _FilePart) else len(part)
+
+            if size:
+                self._parts.append((part, size))
+                self._starts.append(self.len)
+                self.len += size
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._position
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        if whence == io.SEEK_CUR:
+            offset += self._position
+        elif whence == io.SEEK_END:
+            offset += self.len
+        elif whence != io.SEEK_SET:
+            raise ValueError(f"invalid whence ({whence}, should be 0, 1 or 2)")
+
+        if offset < 0:
+            raise ValueError(f"negative seek value {offset}")
+
+        self.in_flight = False
+        self._position = offset
+        return offset
+
+    def read(self, size: Optional[int] = -1) -> bytes:
+        """
+        Hands out the next block of the body: `size` bytes, fewer at its end, all that is left for None or
+        a negative size.
+
+        :raises TimeoutError: If the deadline has passed and bytes of the body are left.
+        :raises OSError: If a file of the body cannot be read or has become shorter than it was.
+        """
+        self.in_flight = False
+        block = self._take(size)
         self.in_flight = bool(block)
         return block
 
-    def seek(self, *args) -> int:
-        self.in_flight = False
-        return super().seek(*args)
+    def readinto(self, buffer) -> int:
+        """
+        Like read(), but in_flight is left as it is: only read() is known to be followed by a write of
+        the block to the socket.
+        """
+        view = memoryview(buffer).cast('B')
+        block = self._take(len(view))
+        view[:len(block)] = block
+        return len(block)
+
+    def getvalue(self) -> bytes:
+        """
+        Returns the whole body as bytes, with its files read into memory: for tests. It does not move
+        the position, does not change in_flight and is not stopped by the time limit.
+        """
+        position = self._position
+        self._position = 0
+
+        try:
+            return self._take(-1, limited=False)
+        finally:
+            self._position = position
+
+    def _take(self, size: Optional[int], limited: bool = True) -> bytes:
+        """
+        Takes the next `size` bytes of the body, as read() counts them, and moves the position behind them.
+        A call that fails moves nothing.
+
+        :param limited: False to take the bytes whatever the deadline is.
+        """
+        left = self.len - self._position
+        size = left if size is None or size < 0 else min(size, left)
+
+        if size <= 0:
+            return b''
+
+        if limited and self.deadline is not None and time.monotonic() >= self.deadline:
+            self.expired = True
+            raise TimeoutError('the time limit of the upload has passed')
+
+        blocks = []
+        position = self._position
+        end = position + size
+        index = bisect.bisect_right(self._starts, position) - 1
+
+        while position < end:
+            part, part_size = self._parts[index]
+            offset = position - self._starts[index]
+            count = min(end - position, part_size - offset)
+            block = part.read(offset, count) if isinstance(part, _FilePart) else part[offset:offset + count]
+            blocks.append(block)
+            position += len(block)
+
+            if offset + len(block) >= part_size:
+                index += 1
+
+        self._position = position
+        return blocks[0] if len(blocks) == 1 else b''.join(blocks)
 
 
 class _LogConsole(Console):
@@ -105,7 +259,9 @@ class TelegramRequests:
         so it is also the longest time an upload may go without progress. Default is Config.REQUEST_TIMEOUT.
     :param max_send_time: Time limit of one post() call with all its retries, in seconds. It is checked between
         attempts: the timeouts of an attempt are cut to the time left, and a retry is not started when less than
-        MIN_ATTEMPT_TIME seconds are left (less than the read timeout, if it is shorter).
+        MIN_ATTEMPT_TIME seconds are left (less than the read timeout, if it is shorter). It is checked during
+        an upload too, before every block: an upload that is not finished when the time has passed is stopped
+        and post() returns False, so a big file on a slow connection needs a longer limit.
         Default is Config.MAX_SEND_TIME.
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came (a read timeout, a connection closed without an answer). Telegram may have accepted such a request,
@@ -155,8 +311,14 @@ class TelegramRequests:
         Errors before and during the upload, 429 and 5xx responses are retried until the attempts run out or
         max_send_time passes. Other 4xx responses are not retried. A request whose body was sent in full and
         that got no answer may have been accepted by Telegram, so it is sent again only unconfirmed_retries times
-        (a request without a body is not counted). The body is built once, with the files read from their start,
-        and every attempt sends the same body.
+        (a request without a body is not counted). An upload that is still going on when max_send_time has
+        passed is stopped, and no further attempt is made.
+
+        The body is prepared once and every attempt sends the same body. A file on disk (a binary file object
+        with a file descriptor) is not loaded into memory: it is read in blocks while it is sent, on every
+        attempt from its start and up to the size it had when the body was prepared. If it has become shorter
+        by then, the attempt fails like an upload that broke off. Other file values are read once, from their
+        start, and kept in memory.
 
         :param mode: Bot API method, e.g. 'sendMessage'.
         :param data: Form fields of the request.
@@ -175,7 +337,8 @@ class TelegramRequests:
 
         try:
             body, headers = self._encode_body(data, files)
-            size = len(body.getvalue())
+            body.deadline = deadline
+            size = body.len
         except Exception as e:
             self._log(f"|WARNING| Unable to prepare {target}: {self._error_text(e)}")
             return False
@@ -212,13 +375,18 @@ class TelegramRequests:
                 )
             except NETWORK_ERRORS as e:
                 last_error = self._error_text(e)
+                uploaded = body.tell()
 
-                if isinstance(e, (ValueError, OverflowError)):
+                if body.expired:
+                    # The body refused to hand out its next block. The time is over, so no retry follows
+                    last_error = (
+                        f"the upload was stopped by the time limit (max_send_time is {self.max_send_time:g} s) "
+                        f"at {uploaded:,} of {size:,} bytes"
+                    )
+                elif isinstance(e, (ValueError, OverflowError)):
                     self._log(f"|WARNING| Unable to send {target}: {last_error}")
                     return False
-
-                uploaded = body.tell()
-                if size and uploaded >= size and not body.in_flight:
+                elif size and uploaded >= size and not body.in_flight:
                     unconfirmed += 1
                     note = '. The request was sent in full: the message may have been delivered'
                 elif uploaded and size > Config.MAX_DOCUMENT_SIZE:
@@ -572,14 +740,20 @@ class TelegramRequests:
         requests and urllib3 then send it in 16 KB blocks, so the connect timeout limits each block instead of
         the whole upload, and the body tells after a failed attempt whether it was sent in full.
 
+        The bytes are the ones requests builds. A binary file with a file descriptor and seek() (a file on disk)
+        is not read here: requests gets a marker in its place, and the body is cut at the markers into bytes
+        and files that are read while they are sent. Other values (bytes, str, BytesIO, files opened as text)
+        are read into memory once.
+
         Text that cannot be encoded (e.g. lone surrogates) raises here, before any request is made.
 
         :return: The body and the headers to send with it.
         """
         cls._rewind(files)
+        streamed = []
         request = requests.PreparedRequest()
         request.prepare_headers(None)
-        request.prepare_body(data, files or None)
+        request.prepare_body(data, cls._mark_streamed(files, streamed) or None)
         content = request.body
 
         if hasattr(content, 'read'):
@@ -587,8 +761,98 @@ class TelegramRequests:
         if isinstance(content, str):
             content = content.encode('utf-8')
 
+        parts, start = [], 0
+        content = content or b''
+
+        for marker, part in streamed:
+            position = content.find(marker, start)
+            if position < 0:
+                raise ValueError(f"the place of the file {part.name} was not found in the request body")
+
+            parts.extend([content[start:position], part])
+            start = position + len(marker)
+
+        parts.append(content[start:])
         content_type = request.headers.get('Content-Type')
-        return _Body(content or b''), {'Content-Type': content_type} if content_type else None
+        return _Body(*parts), {'Content-Type': content_type} if content_type else None
+
+    @classmethod
+    def _mark_streamed(cls, files, streamed: list):
+        """
+        Replaces every file that can be read while it is sent with a marker and adds (marker, _FilePart)
+        to `streamed`, in the order of the body. The marker has a random part: it cannot be met in the fields
+        or in the files kept in memory. Values that requests would not take are left for it to refuse.
+
+        A file object given twice is read from disk once: where it is met again it gives no bytes, as it does
+        when requests reads it for the second time.
+
+        :return: The files as a list of (field, value), or what was given if it is empty.
+        """
+        if not files:
+            return files
+
+        token = uuid.uuid4().hex
+        seen = set()
+        marked = []
+
+        for item in to_key_val_list(files):
+            if isinstance(item, (tuple, list)) and len(item) == 2:
+                field, value = item
+
+                # requests takes a file object or (filename, file object[, content type[, headers]])
+                if not isinstance(value, (tuple, list)):
+                    value = (guess_filename(value) or field, value)
+
+                if 2 <= len(value) <= 4:
+                    name, file = value[:2]
+                    content = None
+
+                    if id(file) in seen:
+                        content = b''
+                    else:
+                        part = cls._get_file_part(file, str(name or field))
+
+                        if part is not None:
+                            seen.add(id(file))
+                            content = f"<file {len(streamed)} of the request {token}>".encode('ascii')
+                            streamed.append((content, part))
+
+                    if content is not None:
+                        item = (field, (name, content) + tuple(value[2:]))
+
+            marked.append(item)
+
+        return marked
+
+    @classmethod
+    def _get_file_part(cls, file, name: str) -> Optional[_FilePart]:
+        """
+        Returns the file as a part of the body that is read from disk while it is sent, or None for a value
+        that is read into memory as before: one without a file descriptor or seek() (bytes, str, BytesIO),
+        a file whose read gives text, and a file whose size and first byte do not agree or cannot be taken.
+
+        The size is taken now and the first byte is read: a file that cannot be read is found before any
+        request is made.
+        """
+        try:
+            file.fileno()
+
+            if not file.seekable():
+                return None
+
+            file.seek(0, io.SEEK_END)
+            size = file.tell()
+            file.seek(0)
+            first = file.read(1)
+            file.seek(0)
+        except Exception:
+            cls._rewind({name: file})
+            return None
+
+        if not isinstance(first, bytes) or bool(first) != bool(size):
+            return None
+
+        return _FilePart(file, size, name)
 
     @staticmethod
     def _rewind(files: Optional[dict]) -> None:

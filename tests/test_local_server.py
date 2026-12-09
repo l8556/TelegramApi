@@ -31,6 +31,7 @@ import pytest
 import requests
 import rich
 
+import telegram.Send.tools.telegram_request as request_module
 from conftest import TOKEN, CHAT_ID
 from telegram import Telegram
 from telegram.Send.Document import Document
@@ -596,6 +597,7 @@ def test_media_group_body_is_streamed_in_blocks(server, big_file, tmp_path, send
 
     For comparison, requests.post(files=...) sends the whole body with one send() call: one sendall of 3 MB that
     must finish within the socket timeout. That is why TelegramRequests.post builds the body itself.
+    The file is read from disk as the blocks are sent, so the body is not held in memory either.
     """
     tg = make_telegram(server, tmp_path)
     results = record_post_results(tg)
@@ -623,7 +625,8 @@ def test_media_group_body_is_streamed_in_blocks(server, big_file, tmp_path, send
 def test_slow_but_steady_upload_is_not_cut_by_connect_timeout(slow_server, big_file, tmp_path, send_calls):
     """
     The server reads the 3 MB body at about 600 KB/s (about 5 s) with a 16 KB receive buffer, while the connect
-    timeout is 1 s. The upload keeps making progress, so it must succeed with a single attempt.
+    timeout is 1 s. The upload keeps making progress, so it must succeed with a single attempt. What limits
+    the whole upload is max_send_time, 60 s here: see test_document_upload_is_stopped_when_max_send_time_has_passed.
 
     On Linux a single sendall of the whole body (requests.post(files=...)) is expected to fail here after 1 s: since
     Python 3.5 the socket timeout limits the whole sendall, and the kernel buffers are much smaller than 3 MB.
@@ -654,6 +657,75 @@ def test_slow_but_steady_upload_is_not_cut_by_connect_timeout(slow_server, big_f
         f"{client_upload:.2f} s, {len(body_calls)} calls, longest call {longest_call:.3f} s"
     )
     assert longest_call < 1
+
+
+class TickingClock:
+    """
+    Stands in for the time module inside the transport: every monotonic() call is one second later than
+    the one before, and sleep() does not wait. post() asks for the time before every block of an upload,
+    so its time limit passes after about that many blocks, and the test waits for nothing.
+    """
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps = []
+
+    def monotonic(self) -> float:
+        self.now += 1
+        return self.now
+
+    def sleep(self, seconds) -> None:
+        self.sleeps.append(seconds)
+
+
+def wait_for(condition, timeout=5):
+    """
+    Waits for what a server thread does after the client has closed the connection.
+    """
+    limit = time.monotonic() + timeout
+
+    while not condition() and time.monotonic() < limit:
+        time.sleep(0.01)
+
+    return condition()
+
+
+def test_document_upload_is_stopped_when_max_send_time_has_passed(server, big_file, tmp_path, monkeypatch, capsys):
+    """
+    The whole stack with a file that Document.send opens: the body reads it from disk block by block and hands
+    out no block after the time limit. On the clock of the test that is after fewer than 50 of its 193 blocks.
+    The connection is closed with a part of the body sent, the result is False and no other attempt is made.
+    """
+    monkeypatch.setattr(request_module, 'time', TickingClock())
+    tg = make_telegram(server, tmp_path, max_send_time=50, max_request_attempts=3)
+    results = record_post_results(tg)
+
+    tg.send_document(big_file)
+
+    assert results == [False]
+    assert wait_for(lambda: len(server.requests) == 1)
+    request = server.requests[0]
+    assert 'Transfer-Encoding' not in request.headers
+    size = int(request.headers['Content-Length'])
+    assert size > BIG_FILE_SIZE
+
+    lines = log_lines(capsys.readouterr().out)
+    assert len(lines) == 2, lines
+    stopped = re.fullmatch(
+        r"\|WARNING\| Attempt 1/3 to send 'sendDocument' with files: report_full\.zip failed: (the upload was "
+        r"stopped by the time limit \(max_send_time is 50 s\) at ([\d,]+) of ([\d,]+) bytes)",
+        lines[0]
+    )
+    assert stopped, lines
+    uploaded = int(stopped.group(2).replace(',', ''))
+    assert int(stopped.group(3).replace(',', '')) == size
+    assert 40 * 16384 <= uploaded <= 50 * 16384 and uploaded % 16384 == 0
+    assert len(request.body) == uploaded, 'the server did not get exactly the blocks that were handed out'
+    assert re.fullmatch(
+        r'\|WARNING\| Telegram send failed after 1 attempts / \d+ s: ' + re.escape(stopped.group(1)), lines[1]
+    ), lines
+    assert len(server.requests) == 1
+    os.remove(big_file)  # On Windows a file that is still open cannot be removed
 
 
 @pytest.fixture
