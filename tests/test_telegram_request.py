@@ -6215,7 +6215,9 @@ def test_token_that_was_not_given_as_an_argument_is_masked_from_the_creation_of_
     assert record.getMessage() == 'POST /bot***/sendMessage'
 
 
-def test_object_without_a_token_adds_nothing_to_the_filter(fake_post):
+def test_object_without_a_token_adds_nothing_to_the_filter(fake_post, monkeypatch):
+    monkeypatch.setattr(tr_module.Auth, '_read', lambda self, file_path: None)  # no file of any home is looked at
+    monkeypatch.delenv('TELEGRAM_TOKEN', raising=False)
     post = fake_post(response(200))
     tg = TelegramRequests(chat_id=CHAT_ID)
     assert tg.auth.token is None

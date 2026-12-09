@@ -14,7 +14,8 @@ class Document(Send):
     Handles sending documents via Telegram.
 
     :param requests: An instance of TelegramRequests for making API calls.
-    :param tmp_dir: Temporary directory for storing files. Default is system temporary directory.
+    :param tmp_dir: Temporary directory for the archive of a document that has to be compressed.
+        Default is system temporary directory.
     """
     _MAX_DOCUMENT_SIZE: Optional[int] = None  # Set to use this limit instead of Config.MAX_DOCUMENT_SIZE
 
@@ -119,6 +120,10 @@ class Document(Send):
         """
         Prepares the document for sending. A directory is compressed to <name>.zip, and so is a file whose
         size exceeds Config.MAX_DOCUMENT_SIZE. Any other path is returned as it is.
+
+        An error of the compression is raised here, and the archive stays in the directory: the caller
+        deletes it. send() calls prepare_file() instead, which never raises, with a private directory
+        that is removed after the send.
 
         :param doc_path: Path to the document to be prepared: str, bytes or os.PathLike.
         :param tmp_dir: The directory for the archive. Default is tmp_dir of the object.

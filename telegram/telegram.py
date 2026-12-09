@@ -13,21 +13,30 @@ class Telegram:
     The send methods do not raise on network errors or on a refusal of Telegram: they return True if
     everything was delivered and False otherwise, and `last_error` then tells why.
 
-    :param token: Telegram bot token.
-    :param chat_id: ID of the chat where messages are sent.
+    :param token: Telegram bot token. Default is None: the content of the file ~/.telegram/token or,
+        without it, the environment variable TELEGRAM_TOKEN.
+    :param chat_id: ID of the chat where messages are sent. Default is None: the content of the file
+        ~/.telegram/chat or, without it, the environment variable CHANNEL_ID.
+        Without the token or the chat id nothing is raised and nothing can be sent: see is_configured.
     :param tmp_dir: Temporary directory for storing files: the archive of a document that has to be compressed
         is written into a private directory inside it, which is removed after the send.
         Default is system temporary directory.
-    :param proxy: Proxy settings for HTTP connections.
-    :param proxy_file: Path to a file containing proxy settings.
+    :param proxy: Proxy settings for HTTP connections: a Proxy object. The proxy is checked with one request
+        when the object is created. While it does not answer, requests are sent without it, and every send
+        asks for it again.
+    :param proxy_file: Path to a JSON file containing proxy settings (see ProxyFile). It is used when no proxy
+        is given. Default is None: ~/.telegram/proxy.json, which is also used when the path is not a file.
     :param max_request_attempts: Maximum number of attempts to send one request. Default is 10.
     :param interval: Interval between retries in seconds. Default is 5 seconds.
     :param timeout: Timeout of one request: (connect, read) in seconds or one number for both.
-        Default is Config.REQUEST_TIMEOUT.
+        Default is Config.REQUEST_TIMEOUT. On Windows Ctrl+C during a request takes effect when the current
+        socket wait ends, at most the timeout later; Ctrl+Break stops the process at once.
     :param max_send_time: Time limit of one request with all its retries, in seconds. An upload that is still
         going on when the time has passed is stopped. A message or a document is one request (one more if
         Telegram cannot parse its text and it is sent again as plain text), a media group is one request
-        for every chunk of its files (see send_media_group), each with its own limit.
+        for every chunk of its files and one more for its full caption when that is sent after the group
+        (see send_media_group), each with its own limit. A socket wait that has begun is not cut short:
+        a request can end later than the limit by one connect and one read timeout.
         Default is Config.MAX_SEND_TIME.
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came. Telegram may have accepted such a request, so every repeat can post the message once more.

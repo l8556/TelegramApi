@@ -17,10 +17,15 @@ class File:
     @staticmethod
     def compress(path: str, archive_path: str = None, delete: bool = False, compress_type: int = 8) -> None:
         """
+        Compresses a file or a directory into a zip archive. A path that does not exist is reported
+        with one line and nothing is written.
+
+        :param path: Path to the file or the directory to compress.
+        :param archive_path: Path to the archive file. Its directory is created if it does not exist.
+            Default is None: <name>.zip next to the file, or inside the directory that is compressed.
+        :param delete: If True, what was compressed is deleted afterwards: the file, or everything
+            in the directory except the archive.
         :param compress_type: ZIP_STORED = 0, ZIP_DEFLATED = 8, ZIP_BZIP2 = 12, ZIP_LZMA = 14
-        :param path: Path to compression files.
-        :param archive_path: Path to the archive file.
-        :param delete:  Deleting files after compression.
         """
         if not os.path.exists(path):
             return log(f'|COMPRESS WARNING| Path for compression does not exist: {path}', style='bold red')

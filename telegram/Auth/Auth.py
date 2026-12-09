@@ -30,7 +30,7 @@ class Auth:
         """
         Retrieves the Telegram bot token from the 'token' file or environment variable 'TELEGRAM_TOKEN'.
 
-        :return: Telegram bot token.
+        :return: Telegram bot token, or None if neither has it.
         """
         return self._get_value('token', 'token', 'token', 'TELEGRAM_TOKEN')
 
@@ -38,7 +38,7 @@ class Auth:
         """
         Retrieves the chat or channel ID from the 'chat' file or environment variable 'CHANNEL_ID'.
 
-        :return: Chat ID.
+        :return: Chat ID, or None if neither has it.
         """
         return self._get_value('chat id', 'chat_id', 'chat', 'CHANNEL_ID')
 

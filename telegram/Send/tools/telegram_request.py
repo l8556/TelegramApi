@@ -352,10 +352,13 @@ class TelegramRequests:
         MIN_ATTEMPT_TIME seconds are left (less than the read timeout, if it is shorter). It is checked during
         an upload too, before every block: an upload that is not finished when the time has passed is stopped
         and post() returns False, so a big file on a slow connection needs a longer limit. The body of
-        the answer is read in blocks, and the reading stops when the time has passed. The time to resolve
-        the host name and a peer that sends its status line and headers byte by byte are limited only by
-        the timeouts. So is the body of a redirect (a 3xx answer with a Location header): requests reads it
-        itself, whatever its size. Default is Config.MAX_SEND_TIME.
+        the answer is read in blocks, and the reading stops when the time has passed. A socket wait that
+        has begun is not cut short: it ends by its timeout, so post() can return later than the limit by
+        one connect and one read timeout. The time to resolve the host name is not limited at all:
+        the system does it, before the connect timeout starts. A peer that sends its status line and
+        headers byte by byte is limited only by the read timeout of every read. So is the body of
+        a redirect (a 3xx answer with a Location header): requests reads it itself, whatever its size.
+        Default is Config.MAX_SEND_TIME.
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came (a read timeout, a connection closed without an answer). Telegram may have accepted such a request,
         so every repeat can post the message once more. Default is 1.
@@ -407,7 +410,7 @@ class TelegramRequests:
         Sends a request to the Telegram Bot API. Never raises on network errors or error responses.
 
         Errors before and during the upload, 429 and 5xx responses are retried until the attempts run out or
-        max_send_time passes. Other 4xx responses are not retried. A request whose body was sent in full and
+        max_send_time passes. Other responses below 500 are not retried. A request whose body was sent in full and
         that got no answer may have been accepted by Telegram, so it is sent again only unconfirmed_retries times
         (a request without a body is not counted). An upload that is still going on when max_send_time has
         passed is stopped, and no further attempt is made.

@@ -19,7 +19,8 @@ class ProxyFile:
     anything else (no `ip` or no `port`, a password without a login): the file is not used.
 
     A file that is not used, or cannot be read, is reported with one warning line, once per process.
-    Nothing is cached: the file is looked for and read every time it is asked for.
+    Nothing is cached: the file is looked for when the object is created and read every time its proxy
+    is asked for.
 
     :param path: Optional. Path to the JSON file: str, bytes or os.PathLike. Without it, or when it is not a file,
         the default file ~/.telegram/proxy.json is used.
