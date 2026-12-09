@@ -27,7 +27,7 @@ class Telegram:
     :param max_send_time: Time limit of one request with all its retries, in seconds. An upload that is still
         going on when the time has passed is stopped. A message or a document is one request (one more if
         Telegram cannot parse its text and it is sent again as plain text), a media group is one request
-        for every Config.MAX_MEDIA_GROUP_LENGTH files, each with its own limit.
+        for every chunk of its files (see send_media_group), each with its own limit.
         Default is Config.MAX_SEND_TIME.
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came. Telegram may have accepted such a request, so every repeat can post the message once more.
@@ -126,16 +126,32 @@ class Telegram:
         """
         Sends a media group to the specified chat.
 
-        :param document_paths: List of paths to the media files to send.
-        :param caption: Caption for the media group. Default is None.
-        :param media_type: Type of media ('photo', 'video', 'audio', 'document'). Default is 'document'.
+        The files are sent in chunks of at most Config.MAX_MEDIA_GROUP_LENGTH files and
+        Config.MAX_MEDIA_GROUP_SIZE bytes, one request for a chunk; a chunk that fails is skipped and the next
+        one is sent. A directory is sent as a zip archive, and so is a file larger than
+        Config.MAX_DOCUMENT_SIZE. A path that cannot be sent (no such file, a file that cannot be opened,
+        an empty file) is skipped: one line names it, the other files are sent and the result is False.
+
+        :param document_paths: Paths to the media files to send: a list or any other iterable of str, bytes or
+            os.PathLike. One path is one file. Without paths, and when no file can be sent, the message
+            'No files to send.' is sent instead, with the caption.
+        :param caption: Caption for the media group: it is put on the last file of every chunk.
+            Default is None: no caption. A value that is not a str is converted to one. A caption longer than
+            Config.MAX_CAPTCHA_LENGTH is cut to it and sent as plain text, and the whole caption is sent as
+            the document full_caption.txt: as the last file of the group when media_type is 'document',
+            with a request of its own after the group for any other media type.
+        :param media_type: Type of media: 'photo', 'video', 'audio' or 'document'. Default is 'document'.
+            With any other value one line says so, nothing is sent and the result is False.
         :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML').
             Default is None: Config.DEFAULT_PARSE_MOD, which is 'Markdown'.
+            An empty string or False means plain text. A caption that Telegram cannot parse in its parse mode
+            is sent once more as plain text.
         :param max_request_attempts: Maximum number of attempts to send each chunk of the media group.
             Default is None: the max_request_attempts given to the constructor.
-        :return: The result of MediaGroup.send.
+        :return: True if every file was delivered, and the full caption when there was one to send.
+            Without paths: True if the message was delivered. False otherwise: see last_error.
         """
-        return MediaGroup(self.requests).send(
+        return MediaGroup(self.requests, self.tmp_dir).send(
             document_paths=document_paths,
             caption=caption,
             media_type=media_type,

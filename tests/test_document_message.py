@@ -1517,6 +1517,36 @@ def test_empty_paths_give_an_empty_list(paths):
     assert Send._paths(paths) == []
 
 
+@pytest.mark.parametrize('value', [5, 0, 2.5, True, object()], ids=['int', 'zero', 'float', 'bool', 'object'])
+def test_value_that_is_neither_a_path_nor_an_iterable_is_one_path(value):
+    """
+    Nothing is raised for it: the sender skips it later with the line of a file that cannot be sent.
+    """
+    paths = Send._paths(value)
+
+    assert paths == [value] and paths[0] is value
+
+
+def test_paths_of_a_sequence_without_iter_become_a_list():
+    class Reports(object):
+        def __getitem__(self, index):
+            return ['a.txt', 'b.txt'][index]
+
+    assert Send._paths(Reports()) == ['a.txt', 'b.txt']
+
+
+def test_error_of_the_iterable_of_paths_is_not_taken_for_one_path():
+    """
+    A TypeError that the caller's generator raises is the caller's error, not a value that cannot be iterated.
+    """
+    def found_reports():
+        yield 'a.txt'
+        raise TypeError('the search of the reports failed')
+
+    with pytest.raises(TypeError, match='the search of the reports failed'):
+        Send._paths(found_reports())
+
+
 # ---------------------------------------------------------------- Send: a skipped file and the reasons of a failure
 
 def test_skipped_file_is_one_line_and_one_reason(stub, lines):

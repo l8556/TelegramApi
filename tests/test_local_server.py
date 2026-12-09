@@ -10,7 +10,6 @@ The log lines of the package are printed by telegram.utils.log.log (TelegramRequ
 without wrapping, so the checks compare whole lines of the captured output.
 
 The file takes about 10 s: the 429 check waits retry_after + 2 s and the slow upload check about 5 s.
-The strict xfail checks document known defects: they fail while the defect is there.
 """
 import http.client
 import io
@@ -20,6 +19,7 @@ import re
 import socket
 import socketserver
 import sys
+import tempfile
 import threading
 import time
 import zipfile
@@ -34,6 +34,7 @@ import rich
 import telegram.Send.tools.telegram_request as request_module
 from conftest import TOKEN, CHAT_ID
 from telegram import Telegram
+from telegram.config import Config
 from telegram.Send.Document import Document
 from telegram.Send.Message import Message
 
@@ -254,32 +255,15 @@ def post_calls(monkeypatch):
 
 
 @pytest.fixture
-def default_tmp(tmp_path, monkeypatch):
+def system_tmp(tmp_path, monkeypatch):
     """
-    The default tmp_dir of Message is gettempdir(), evaluated at import. Points it to tmp_path/default_tmp, so a file
-    that the code writes there stays inside the test directory.
+    Points the system temp dir of the tempfile module to a directory of the test: a file that the code writes
+    there stays inside the test directory and is seen by the test.
     """
-    path = tmp_path / 'default_tmp'
+    path = tmp_path / 'system_tmp'
     path.mkdir()
-    monkeypatch.setattr(Message.__init__, '__defaults__', (str(path),))
+    monkeypatch.setattr(tempfile, 'tempdir', str(path))
     return path
-
-
-@pytest.fixture
-def made_docs(monkeypatch):
-    """
-    Records the path returned by every Message.make_doc call.
-    """
-    paths = []
-    original = Message.make_doc
-
-    def _make_doc(self, *args, **kwargs):
-        path = original(self, *args, **kwargs)
-        paths.append(path)
-        return path
-
-    monkeypatch.setattr(Message, 'make_doc', _make_doc)
-    return paths
 
 
 def make_telegram(server, tmp_path, **kwargs):
@@ -366,6 +350,27 @@ def parse_multipart(request):
     return fields
 
 
+def media_of(request):
+    """
+    Returns the media items of a sendMediaGroup request: the JSON list of its 'media' field.
+    """
+    return json.loads(parse_multipart(request)['media'].data.decode('utf-8'))
+
+
+def group_files(request):
+    """
+    Returns the files of a sendMediaGroup request as [(file name, content), ...], in the order of its media items.
+    The files must be keyed by their position in the request, file0, file1, ..., and every media item must point
+    to the file of its own position: a name of a file on disk is never a key.
+    """
+    fields = parse_multipart(request)
+    keys = [f'file{number}' for number in range(len(fields) - 2)]
+    assert list(fields) == ['chat_id', 'media'] + keys
+    assert fields['chat_id'].filename is None and fields['chat_id'].data == CHAT_ID.encode('ascii')
+    assert [item['media'] for item in media_of(request)] == [f'attach://{key}' for key in keys]
+    return [(fields[key].filename, fields[key].data) for key in keys]
+
+
 def log_lines(text):
     """
     Lines of the captured output, without ANSI style codes in case the console decides to use colors.
@@ -385,7 +390,7 @@ def test_media_group_body_reaches_server_complete(server, tmp_path):
     tg = make_telegram(server, tmp_path)
     results = record_post_results(tg)
 
-    tg.send_media_group(paths, caption=caption)
+    assert tg.send_media_group(paths, caption=caption) is True
 
     assert results == [True]
     assert len(server.requests) == 1
@@ -394,46 +399,52 @@ def test_media_group_body_reaches_server_complete(server, tmp_path):
     assert request.path == f'/bot{TOKEN}/sendMediaGroup'
     check_body_framing(request)
 
-    fields = parse_multipart(request)
-    assert list(fields) == ['chat_id', 'media'] + list(contents)
-    assert fields['chat_id'].filename is None
-    assert fields['chat_id'].data == CHAT_ID.encode('ascii')
+    files = group_files(request)
+    assert [name for name, content in files] == list(contents)
+    for name, content in files:
+        assert content == contents[name], f"{name} arrived damaged"
 
-    media = json.loads(fields['media'].data.decode('utf-8'))
-    assert [item['media'] for item in media] == [f'attach://{name}' for name in contents]
-    assert all(item['type'] == 'document' for item in media)
-    assert 'caption' not in media[0] and 'caption' not in media[1]
-    assert media[-1]['caption'] == caption
-    assert media[-1]['parse_mode'] == 'Markdown'
-
-    for name, content in contents.items():
-        assert fields[name].filename == name
-        assert fields[name].data == content, f"{name} arrived damaged"
+    assert media_of(request) == [
+        {'type': 'document', 'media': 'attach://file0'},
+        {'type': 'document', 'media': 'attach://file1'},
+        {'type': 'document', 'media': 'attach://file2', 'caption': caption, 'parse_mode': 'Markdown'},
+    ]
+    assert tg.last_error is None
 
     for path in paths:
         os.remove(path)  # On Windows a file that is still open cannot be removed
 
 
-def test_media_group_long_caption_sends_full_caption_file(server, tmp_path, default_tmp):
+def test_media_group_long_caption_sends_full_caption_file(server, tmp_path, system_tmp, monkeypatch):
     """
-    A caption over 1000 characters: the media group gets full_caption.txt and the caption is cut to 1000.
-    MediaGroup creates Message without tmp_dir, so full_caption.txt goes to default_tmp (see the xfail checks below).
+    A caption over 1000 characters with documents: the whole caption is the last document of the group,
+    full_caption.txt, and the caption of the group is its first 1000 characters, as plain text.
+    The file is uploaded from memory: it is not written into tmp_dir or into the system temp directory,
+    and a full_caption.txt that another run left in tmp_dir is neither sent nor replaced nor deleted.
     """
-    path = write_file(tmp_path / 'report.csv')
-    caption = 'Длинная подпись [/b] ' * 100
-    tg = make_telegram(server, tmp_path)
+    monkeypatch.setattr(Message, 'make_doc', lambda *args, **kwargs: pytest.fail('make_doc was called'))
+    tg_tmp = tmp_path / 'tg_tmp'
+    write_file(tg_tmp / 'full_caption.txt', b'the caption of another run')
+    content = 'файл;статус\r\n'.encode('utf-8') * 100
+    path = write_file(tmp_path / 'report.csv', content)
+    caption = 'Длинная подпись [/b] *x2t_7.6\r\n' * 100
+    tg = make_telegram(server, tmp_path, tmp_dir=str(tg_tmp))
     results = record_post_results(tg)
 
-    tg.send_media_group([path], caption=caption)
+    assert tg.send_media_group([path], caption=caption) is True
 
     assert results == [True]
     assert len(server.requests) == 1
-    fields = parse_multipart(server.requests[0])
-    assert fields['full_caption.txt'].filename == 'full_caption.txt'
-    assert fields['full_caption.txt'].data == caption.encode('utf-8')
-    media = json.loads(fields['media'].data.decode('utf-8'))
-    assert [item['media'] for item in media] == ['attach://report.csv', 'attach://full_caption.txt']
-    assert media[-1]['caption'] == caption[:1000]
+    check_body_framing(server.requests[0])
+    assert group_files(server.requests[0]) == [('report.csv', content), ('full_caption.txt', caption.encode('utf-8'))]
+    assert media_of(server.requests[0]) == [
+        {'type': 'document', 'media': 'attach://file0'},
+        {'type': 'document', 'media': 'attach://file1', 'caption': caption[:1000]},
+    ]
+    assert os.listdir(str(tg_tmp)) == ['full_caption.txt']
+    assert (tg_tmp / 'full_caption.txt').read_bytes() == b'the caption of another run'
+    assert os.listdir(str(system_tmp)) == []
+    assert tg.last_error is None
     os.remove(path)  # On Windows a file that is still open cannot be removed
 
 
@@ -564,9 +575,10 @@ def test_502_html_then_200_resends_identical_body(server, tmp_path, capsys):
     check_body_framing(second)
     assert first.body == second.body, 'the retry sent a different body'
 
-    fields = parse_multipart(second)
-    for name, content in contents.items():
-        assert fields[name].data == content, f"{name} arrived damaged on the retry"
+    files = group_files(second)
+    assert [name for name, content in files] == list(contents)
+    for name, content in files:
+        assert content == contents[name], f"{name} arrived damaged on the retry"
 
     out = capsys.readouterr().out
     assert log_lines(out) == [
@@ -1039,79 +1051,43 @@ def test_media_group_failed_chunk_is_skipped_and_next_chunk_is_sent(server, tmp_
     tg = make_telegram(server, tmp_path)
     results = record_post_results(tg)
 
-    tg.send_media_group(paths, caption='nightly')
+    assert tg.send_media_group(paths, caption='nightly') is False
 
     assert results == [False, True]
     assert [request.path for request in server.requests] == [MEDIA_GROUP_PATH] * 2
-    first, second = (parse_multipart(request) for request in server.requests)
-    assert list(first) == ['chat_id', 'media'] + names[:10]
-    assert list(second) == ['chat_id', 'media', names[10]]
-    assert second[names[10]].data == names[10].encode('ascii')
+    first, second = (group_files(request) for request in server.requests)
+    assert first == [(name, name.encode('ascii')) for name in names[:10]]
+    assert second == [(names[10], names[10].encode('ascii'))]
+    assert [media_of(request)[-1]['caption'] for request in server.requests] == ['nightly', 'nightly']
     assert log_lines(capsys.readouterr().out) == [
         f"|WARNING| Telegram rejected 'sendMediaGroup' with files: {', '.join(names[:10])}: "
         "HTTP 400: Bad Request: wrong file",
         '|WARNING| Media group chunk 1/2 was not sent',
     ]
+    assert tg.last_error == 'Media group chunk 1/2 was not sent: HTTP 400: Bad Request: wrong file'
 
     for path in paths:
         os.remove(path)  # On Windows a file that is still open cannot be removed
 
 
-@pytest.mark.xfail(
-    raises=AssertionError, strict=True,
-    reason='MediaGroup keys the files by basename: of two files named report.csv only the second one is uploaded, '
-           'and both media items point to it'
-)
 def test_media_group_sends_files_with_the_same_name(server, tmp_path):
+    """
+    Two reports with the same name from two folders: both are uploaded, each under its name and with its own
+    content, and each media item points to its own file.
+    """
     paths = [write_file(tmp_path / folder / 'report.csv', folder.encode('ascii')) for folder in ('first', 'second')]
     tg = make_telegram(server, tmp_path)
     results = record_post_results(tg)
 
-    tg.send_media_group(paths)
+    assert tg.send_media_group(paths, caption='two reports') is True
 
     assert results == [True]
-    fields = parse_multipart(server.requests[0])
-    media = json.loads(fields['media'].data.decode('utf-8'))
-    attached = [item['media'][len('attach://'):] for item in media]
-    assert len(set(attached)) == 2, f"both media items point to {attached}"
-    assert [fields[name].data for name in attached] == [b'first', b'second']
-
-
-@pytest.mark.xfail(
-    raises=AssertionError, strict=True,
-    reason='Telegram.send_media_group does not pass its tmp_dir: MediaGroup makes Message(requests) with the '
-           'default tmp_dir (the system temp dir), so full_caption.txt is written there'
-)
-def test_media_group_writes_full_caption_file_to_tmp_dir(server, tmp_path, default_tmp, made_docs):
-    tg_tmp = tmp_path / 'tg_tmp'
-    tg_tmp.mkdir()
-    path = write_file(tmp_path / 'report.csv')
-    tg = make_telegram(server, tmp_path, tmp_dir=str(tg_tmp))
-    results = record_post_results(tg)
-
-    tg.send_media_group([path], caption='c' * 1001)
-
-    assert results == [True]
-    assert 'full_caption.txt' in parse_multipart(server.requests[0])
-    assert made_docs == [os.path.join(str(tg_tmp), 'full_caption.txt')]
-
-
-@pytest.mark.xfail(
-    raises=AssertionError, strict=True,
-    reason='MediaGroup.send never deletes full_caption.txt, while Message.send deletes its message.txt'
-)
-def test_media_group_deletes_full_caption_file_after_sending(server, tmp_path, default_tmp, made_docs):
-    tg_tmp = tmp_path / 'tg_tmp'
-    tg_tmp.mkdir()
-    path = write_file(tmp_path / 'report.csv')
-    tg = make_telegram(server, tmp_path, tmp_dir=str(tg_tmp))
-    results = record_post_results(tg)
-
-    tg.send_media_group([path], caption='c' * 1001)
-
-    assert results == [True]
-    assert len(made_docs) == 1
-    assert not os.path.exists(made_docs[0]), f"{made_docs[0]} is left behind"
+    assert len(server.requests) == 1
+    assert group_files(server.requests[0]) == [('report.csv', b'first'), ('report.csv', b'second')]
+    assert media_of(server.requests[0]) == [
+        {'type': 'document', 'media': 'attach://file0'},
+        {'type': 'document', 'media': 'attach://file1', 'caption': 'two reports', 'parse_mode': 'Markdown'},
+    ]
 
 
 def unzip(data):
@@ -1298,3 +1274,266 @@ def test_api_host_of_config_is_used_by_a_telegram_made_after_it_was_set(server, 
     assert tg.send_message('report') is True
 
     assert [request.path for request in server.requests] == [MESSAGE_PATH]
+
+
+def test_media_group_of_25_paths_with_a_missing_and_an_empty_file(server, tmp_path, capsys):
+    """
+    25 paths of a nightly report, one of which was never written and one of which is empty. The 23 files that
+    can be sent go as three requests of 10, 10 and 3, each file once and each request with the caption on its
+    last item. Each of the two other paths has one line, nothing is raised and the result is False.
+    """
+    names = [f'report_{number:02}.csv' for number in range(25)]
+    contents = {name: f'{name};ok\r\n'.encode('ascii') * (number + 1) for number, name in enumerate(names)}
+    contents[names[18]] = b''
+    paths = [str(tmp_path / 'reports' / name) for name in names]
+    for name in names:
+        if name != names[7]:
+            write_file(tmp_path / 'reports' / name, contents[name])
+    tg = make_telegram(server, tmp_path)
+    results = record_post_results(tg)
+
+    assert tg.send_media_group(paths, caption='nightly: 23 of 25') is False
+
+    sent = [name for name in names if name not in (names[7], names[18])]
+    assert results == [True, True, True]
+    assert [request.path for request in server.requests] == [MEDIA_GROUP_PATH] * 3
+    chunks = [group_files(request) for request in server.requests]
+    assert [len(chunk) for chunk in chunks] == [10, 10, 3]
+    assert [file for chunk in chunks for file in chunk] == [(name, contents[name]) for name in sent]
+    for request in server.requests:
+        check_body_framing(request)
+        media = media_of(request)
+        assert [sorted(item) for item in media[:-1]] == [['media', 'type']] * (len(media) - 1)
+        assert all(item['type'] == 'document' for item in media)
+        assert (media[-1]['caption'], media[-1]['parse_mode']) == ('nightly: 23 of 25', 'Markdown')
+    reasons = [
+        f"File skipped: {paths[7]}: the file does not exist",
+        f"File skipped: {paths[18]}: the file is empty",
+    ]
+    assert log_lines(capsys.readouterr().out) == [f"|WARNING| {reason}" for reason in reasons]
+    assert tg.last_error == '; '.join(reasons)
+
+    for path in paths:
+        if os.path.exists(path):
+            os.remove(path)  # On Windows a file that is still open cannot be removed
+
+
+def test_media_group_of_three_files_of_20_mb_is_two_requests(server, tmp_path, monkeypatch):
+    """
+    Three archives of 20 MB each are 60 MB in one request, and Telegram refuses a request over 50 MB.
+    The sizes are patched instead of writing 60 MB: the first two files fit Config.MAX_MEDIA_GROUP_SIZE
+    and go together, the third one goes with a second request. The bodies carry the real content of the files.
+    """
+    contents = {name: os.urandom(4096) for name in ('docx.zip', 'xlsx.zip', 'pptx.zip')}
+    paths = [write_file(tmp_path / name, content) for name, content in contents.items()]
+    real_getsize = os.path.getsize
+    monkeypatch.setattr(os.path, 'getsize', lambda path: 20_000_000 if path in paths else real_getsize(path))
+    tg = make_telegram(server, tmp_path)
+    results = record_post_results(tg)
+
+    assert Config.MAX_MEDIA_GROUP_SIZE == 45_000_000
+    assert tg.send_media_group(paths, caption='archives') is True
+
+    assert results == [True, True]
+    first, second = server.requests
+    check_body_framing(first)
+    check_body_framing(second)
+    assert group_files(first) == list(contents.items())[:2]
+    assert group_files(second) == list(contents.items())[2:]
+    assert [media_of(request)[-1]['caption'] for request in server.requests] == ['archives', 'archives']
+    assert tg.last_error is None
+
+
+@pytest.mark.parametrize('media_type', ['photo', 'video', 'audio'])
+def test_media_group_long_caption_of_photos_is_sent_after_the_album_as_a_document(
+        server, tmp_path, system_tmp, capsys, media_type
+):
+    """
+    A text file cannot be a photo, and a document cannot be in one album with photos: Telegram would refuse
+    the whole request. With a media type other than 'document' the album has only the files and the start of
+    the caption, and the whole caption follows as full_caption.txt with a sendDocument request of its own.
+    Nothing is written to disk for it.
+    """
+    tg_tmp = tmp_path / 'tg_tmp'
+    tg_tmp.mkdir()
+    contents = {f'page_{number}.png': os.urandom(1024) for number in range(11)}
+    paths = [write_file(tmp_path / name, content) for name, content in contents.items()]
+    caption = '*Отчёт* сравнения_страниц\n' * 60
+    tg = make_telegram(server, tmp_path, tmp_dir=str(tg_tmp))
+    results = record_post_results(tg)
+
+    assert tg.send_media_group(paths, caption, media_type) is True
+
+    assert results == [True, True, True]
+    assert [request.path for request in server.requests] == [MEDIA_GROUP_PATH] * 2 + [f'/bot{TOKEN}/sendDocument']
+    first, second, document = server.requests
+    assert group_files(first) + group_files(second) == list(contents.items())
+    assert len(group_files(first)) == 10
+    for request in (first, second):
+        media = media_of(request)
+        assert all(item['type'] == media_type for item in media)
+        assert [sorted(item) for item in media[:-1]] == [['media', 'type']] * (len(media) - 1)
+        assert sorted(media[-1]) == ['caption', 'media', 'type']
+        assert media[-1]['caption'] == caption[:1000]
+    fields = parse_multipart(document)
+    assert list(fields) == ['chat_id', 'caption', 'document']
+    assert fields['caption'].data == b''
+    assert fields['document'].filename == 'full_caption.txt'
+    assert fields['document'].data == caption.encode('utf-8')
+    assert os.listdir(str(tg_tmp)) == [] and os.listdir(str(system_tmp)) == []
+    assert capsys.readouterr().out == ''
+    assert tg.last_error is None
+
+
+def test_media_group_with_a_directory_sends_its_archive_and_removes_it(server, tmp_path, system_tmp):
+    """
+    A directory among the files of a group goes as <name>.zip. The archive is written into a private directory
+    inside tmp_dir, is still there for the second attempt after a 502, and nothing is left when the send is over.
+    """
+    contents = {'summary.csv': b'file;status\r\n', 'logs/x2t.log': os.urandom(100 * 1024)}
+    for name, content in contents.items():
+        write_file(tmp_path / 'reports' / name, content)
+    path = write_file(tmp_path / 'errors.log', b'no errors\n')
+    tg_tmp = tmp_path / 'tg_tmp'
+    tg_tmp.mkdir()
+    server.responses.append((502, 'text/html', b'<html>502 Bad Gateway</html>'))
+    tg = make_telegram(server, tmp_path, tmp_dir=str(tg_tmp))
+
+    assert tg.send_media_group([str(tmp_path / 'reports'), path], caption='reports') is True
+
+    assert [request.path for request in server.requests] == [MEDIA_GROUP_PATH] * 2
+    assert server.requests[0].body == server.requests[1].body
+    (archive_name, archive), log = group_files(server.requests[1])
+    assert archive_name == 'reports.zip' and unzip(archive) == contents
+    assert log == ('errors.log', b'no errors\n')
+    assert os.listdir(str(tg_tmp)) == [], 'the archive was left in tmp_dir'
+    assert os.listdir(str(system_tmp)) == []
+    assert sorted(os.listdir(str(tmp_path / 'reports'))) == ['logs', 'summary.csv']
+    assert tg.last_error is None
+
+
+def test_media_group_whose_caption_telegram_cannot_parse_is_sent_again_as_plain_text(server, tmp_path, capsys):
+    """
+    Telegram refuses the first of two chunks with 400 "can't parse entities". The chunk is uploaded once more,
+    whole and with the same items, without parse_mode. The second chunk has the same caption: it is sent as
+    plain text at once instead of being refused first.
+    """
+    names = [f'file_{number:02}.txt' for number in range(11)]
+    paths = [write_file(tmp_path / name, name.encode('ascii') * 1000) for name in names]
+    server.responses.append((400, 'application/json', PARSE_ERROR_BODY))
+    tg = make_telegram(server, tmp_path)
+    results = record_post_results(tg)
+
+    assert tg.send_media_group(paths, caption='Bug_12345.docx: 3 files failed') is True
+
+    assert results == [False, True, True]
+    assert [request.path for request in server.requests] == [MEDIA_GROUP_PATH] * 3
+    refused, repeated, next_chunk = server.requests
+    expected = [(name, name.encode('ascii') * 1000) for name in names]
+    assert group_files(refused) == group_files(repeated) == expected[:10]
+    assert group_files(next_chunk) == expected[10:]
+    assert media_of(refused)[-1] == {
+        'type': 'document', 'media': 'attach://file9', 'caption': 'Bug_12345.docx: 3 files failed',
+        'parse_mode': 'Markdown'
+    }
+    assert media_of(repeated)[:-1] == media_of(refused)[:-1]
+    assert media_of(repeated)[-1] == {
+        'type': 'document', 'media': 'attach://file9', 'caption': 'Bug_12345.docx: 3 files failed'
+    }
+    assert media_of(next_chunk) == [
+        {'type': 'document', 'media': 'attach://file0', 'caption': 'Bug_12345.docx: 3 files failed'}
+    ]
+    assert log_lines(capsys.readouterr().out) == [
+        f"|WARNING| Telegram rejected 'sendMediaGroup' with files: {', '.join(names[:10])}: {PARSE_ERROR}",
+        "|WARNING| Telegram could not parse the markup of the text: 'sendMediaGroup' is sent again as plain text",
+    ]
+    assert tg.last_error is None
+
+    for path in paths:
+        os.remove(path)  # On Windows a file that is still open cannot be removed
+
+
+@pytest.mark.parametrize('media_type', ['voice', 'animation', 'Photo'])
+def test_media_group_of_a_media_type_that_an_album_cannot_have_makes_no_request(
+        server, tmp_path, capsys, media_type
+):
+    """
+    Telegram would refuse every chunk after its upload: the group is refused here, before a file is opened.
+    """
+    tg_tmp = tmp_path / 'tg_tmp'
+    tg_tmp.mkdir()
+    write_file(tmp_path / 'reports' / 'summary.csv')
+    path = write_file(tmp_path / 'report.csv')
+    tg = make_telegram(server, tmp_path, tmp_dir=str(tg_tmp))
+
+    assert tg.send_media_group([path, str(tmp_path / 'reports')], 'report', media_type) is False
+
+    reason = (
+        "Media group was not sent: the media type must be 'photo', 'video', 'audio' or 'document', "
+        f"not {media_type!r}"
+    )
+    assert server.requests == []
+    assert log_lines(capsys.readouterr().out) == [f"|WARNING| {reason}"]
+    assert tg.last_error == reason
+    assert os.listdir(str(tg_tmp)) == []
+
+
+def test_media_group_whose_files_are_all_skipped_sends_its_caption_as_a_message(server, tmp_path, capsys):
+    """
+    Not one file of the report can be sent: the caption, which is the summary of the run, still arrives,
+    as the text of a message. The result is False and last_error names the files.
+    """
+    missing = tmp_path / 'run.log'
+    empty = write_file(tmp_path / 'errors.log', b'')
+    tg = make_telegram(server, tmp_path)
+
+    assert tg.send_media_group([str(missing), empty], caption='nightly: 0 failed') is False
+
+    assert [request.path for request in server.requests] == [MESSAGE_PATH]
+    assert parse_qs(server.requests[0].body.decode('ascii'), strict_parsing=True) == {
+        'chat_id': [CHAT_ID], 'text': ['No files to send. nightly: 0 failed'], 'parse_mode': ['Markdown']
+    }
+    reasons = [f"File skipped: {missing}: the file does not exist", f"File skipped: {empty}: the file is empty"]
+    assert log_lines(capsys.readouterr().out) == [f"|WARNING| {reason}" for reason in reasons] + [
+        'No files to send. nightly: 0 failed'
+    ]
+    assert tg.last_error == '; '.join(reasons)
+
+
+@pytest.mark.skipif(sys.platform != 'win32', reason='a file that is opened without sharing is a case of Windows')
+def test_media_group_skips_a_file_that_another_program_holds_open(server, tmp_path, capsys):
+    """
+    The converter still holds its log open and does not share it: the file is there and has a size, so it
+    passes the check, but it cannot be opened when its chunk is built. It is skipped with its line, the other
+    files are sent in one request with the caption on the last of them, and the result is False.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    paths = [write_file(tmp_path / name, name.encode('ascii')) for name in ('summary.csv', 'x2t.log', 'errors.csv')]
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+        wintypes.HANDLE
+    ]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    # GENERIC_READ, no sharing, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL
+    handle = kernel32.CreateFileW(paths[1], 0x80000000, 0, None, 3, 0x80, None)
+    assert handle not in (None, wintypes.HANDLE(-1).value), ctypes.get_last_error()
+    tg = make_telegram(server, tmp_path)
+
+    try:
+        assert tg.send_media_group(paths, caption='nightly') is False
+    finally:
+        kernel32.CloseHandle(handle)
+
+    assert len(server.requests) == 1
+    assert group_files(server.requests[0]) == [('summary.csv', b'summary.csv'), ('errors.csv', b'errors.csv')]
+    assert media_of(server.requests[0])[-1] == {
+        'type': 'document', 'media': 'attach://file1', 'caption': 'nightly', 'parse_mode': 'Markdown'
+    }
+    lines = log_lines(capsys.readouterr().out)
+    assert len(lines) == 1
+    assert lines[0].startswith(f"|WARNING| File skipped: {paths[1]}: PermissionError: ")
+    assert tg.last_error == lines[0][len('|WARNING| '):]

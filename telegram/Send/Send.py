@@ -188,7 +188,8 @@ class Send(ABC):
         Returns the paths of the files to send as a list.
 
         :param paths: A list or any other iterable of paths, one path (str, bytes or os.PathLike: it is
-            one file, not a sequence of characters) or None.
+            one file, not a sequence of characters) or None. A value that is neither a path nor an iterable
+            is taken for one path as well: it is skipped later as a file that cannot be sent.
         :return: The paths as they were given, in a new list. None gives an empty list.
         """
         if paths is None:
@@ -197,7 +198,12 @@ class Send(ABC):
         if isinstance(paths, (str, bytes, os.PathLike)):
             return [paths]
 
-        return list(paths)
+        try:
+            iterator = iter(paths)
+        except TypeError:
+            return [paths]
+
+        return list(iterator)
 
     @staticmethod
     def _path_text(path) -> str:
