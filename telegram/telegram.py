@@ -10,23 +10,33 @@ class Telegram:
     """
     Provides methods to interact with the Telegram Bot API for sending messages, documents, and media groups.
 
+    The send methods do not raise on network errors or on a refusal of Telegram: they return True if
+    everything was delivered and False otherwise, and `last_error` then tells why.
+
     :param token: Telegram bot token.
     :param chat_id: ID of the chat where messages are sent.
-    :param tmp_dir: Temporary directory for storing files. Default is system temporary directory.
+    :param tmp_dir: Temporary directory for storing files: the archive of a document that has to be compressed
+        is written into a private directory inside it, which is removed after the send.
+        Default is system temporary directory.
     :param proxy: Proxy settings for HTTP connections.
     :param proxy_file: Path to a file containing proxy settings.
     :param max_request_attempts: Maximum number of attempts to send one request. Default is 10.
     :param interval: Interval between retries in seconds. Default is 5 seconds.
     :param timeout: Timeout of one request: (connect, read) in seconds or one number for both.
         Default is Config.REQUEST_TIMEOUT.
-    :param max_send_time: Time limit of one request with all its retries, in seconds. A message or a document
-        is one request, a media group is one request for every Config.MAX_MEDIA_GROUP_LENGTH files, each with
-        its own limit. Default is Config.MAX_SEND_TIME.
+    :param max_send_time: Time limit of one request with all its retries, in seconds. An upload that is still
+        going on when the time has passed is stopped. A message or a document is one request (one more if
+        Telegram cannot parse its text and it is sent again as plain text), a media group is one request
+        for every Config.MAX_MEDIA_GROUP_LENGTH files, each with its own limit.
+        Default is Config.MAX_SEND_TIME.
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came. Telegram may have accepted such a request, so every repeat can post the message once more.
         Default is 1.
-    :raises ValueError: If one of these five settings is not a number (a whole number for max_request_attempts
-        and unconfirmed_retries), if interval is negative, or if timeout or max_send_time is not above zero.
+    :param api_host: Address of the Bot API server, for example of a local one: 'http://127.0.0.1:8081'.
+        Default is Config.API_HOST.
+    :raises ValueError: If one of the five settings from max_request_attempts to unconfirmed_retries is not
+        a number (a whole number for max_request_attempts and unconfirmed_retries), if interval is negative,
+        or if timeout or max_send_time is not above zero.
         max_request_attempts below 1 means 1, unconfirmed_retries below 0 means 0, None means the default.
     """
 
@@ -41,36 +51,69 @@ class Telegram:
             interval: Optional[float] = 5,
             timeout: Union[tuple, float, None] = None,
             max_send_time: Optional[float] = None,
-            unconfirmed_retries: Optional[int] = 1
+            unconfirmed_retries: Optional[int] = 1,
+            api_host: Optional[str] = None
     ):
         self.tmp_dir = tmp_dir
         self.requests = TelegramRequests(
             token, chat_id, proxy, proxy_file, max_request_attempts, interval, timeout, max_send_time,
-            unconfirmed_retries
+            unconfirmed_retries, api_host
         )
 
-    def send_message(self, message: str, out_msg: bool = False, parse_mode: str = None) -> None:
+    @property
+    def last_error(self) -> Optional[str]:
+        """
+        Why the last send returned False: the reason as one line, with the token and the proxy passwords
+        masked (several reasons are joined with '; '). None after a send that returned True and before
+        the first send.
+        """
+        return self.requests.last_error
+
+    @property
+    def is_configured(self) -> bool:
+        """
+        True if both the token and the chat id are set. Without one of them nothing can be sent:
+        every send prints a line and returns False.
+        """
+        return bool(self.requests.auth.token and self.requests.auth.chat_id)
+
+    def send_message(self, message: str, out_msg: bool = False, parse_mode: str = None) -> bool:
         """
         Sends a text message to the specified chat.
 
-        :param message: The message to send.
+        A message longer than Config.MAX_MESSAGE_LENGTH is sent as the document message.txt with the start
+        of the message as a plain text caption. A message that Telegram cannot parse in its parse mode
+        (for example a '_' without its pair in Markdown) is sent once more as plain text.
+
+        :param message: The message to send. None means an empty text, bytes are decoded as UTF-8,
+            any other value that is not a str is converted to one.
         :param out_msg: If True, prints the message to standard output. Default is False.
-        :param parse_mode: The parse mode for the message (e.g., 'Markdown', 'HTML'). Default is None.
-        :return: None
+        :param parse_mode: The parse mode for the message (e.g., 'Markdown', 'HTML').
+            Default is None: Config.DEFAULT_PARSE_MOD, which is 'Markdown'.
+            An empty string or False means plain text.
+        :return: True if the message was delivered. False otherwise: see last_error.
         """
-        Message(self.requests, self.tmp_dir).send(message=message, out_msg=out_msg, parse_mode=parse_mode)
+        return Message(self.requests, self.tmp_dir).send(message=message, out_msg=out_msg, parse_mode=parse_mode)
 
-
-    def send_document(self, document_path: str, caption: str = '', parse_mode: str = None) -> None:
+    def send_document(self, document_path: str, caption: str = '', parse_mode: str = None) -> bool:
         """
         Sends a document to the specified chat.
 
-        :param document_path: Path to the document to send.
-        :param caption: Caption for the document. Default is an empty string.
-        :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML'). Default is None.
-        :return: None
+        A directory is sent as a zip archive, and so is a file larger than Config.MAX_DOCUMENT_SIZE.
+        A path that cannot be sent (no such file, a file that cannot be opened, an empty file) is skipped:
+        one line names it, no request is made and the result is False.
+
+        :param document_path: Path to the document to send: str, bytes or os.PathLike.
+        :param caption: Caption for the document. Default is an empty string. None means no caption,
+            a value that is not a str is converted to one. A caption longer than Config.MAX_CAPTCHA_LENGTH
+            is cut to it and sent as plain text, and one line tells how many characters were dropped.
+        :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML').
+            Default is None: Config.DEFAULT_PARSE_MOD, which is 'Markdown'.
+            An empty string or False means plain text. A caption that Telegram cannot parse in its parse mode
+            is sent once more as plain text.
+        :return: True if the document was delivered. False otherwise: see last_error.
         """
-        Document(self.requests, self.tmp_dir).send(document_path, caption, parse_mode)
+        return Document(self.requests, self.tmp_dir).send(document_path, caption, parse_mode)
 
     def send_media_group(self,
             document_paths: list,
@@ -79,19 +122,20 @@ class Telegram:
             parse_mode: str = None,
             max_request_attempts: Optional[int] = None
 
-    ) -> None:
+    ) -> bool:
         """
         Sends a media group to the specified chat.
 
         :param document_paths: List of paths to the media files to send.
         :param caption: Caption for the media group. Default is None.
-        :param media_type: Type of media ('photo', 'video', 'audio', 'document', 'voice', 'animation'). Default is 'document'.
-        :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML'). Default is None.
+        :param media_type: Type of media ('photo', 'video', 'audio', 'document'). Default is 'document'.
+        :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML').
+            Default is None: Config.DEFAULT_PARSE_MOD, which is 'Markdown'.
         :param max_request_attempts: Maximum number of attempts to send each chunk of the media group.
             Default is None: the max_request_attempts given to the constructor.
-        :return: None
+        :return: The result of MediaGroup.send.
         """
-        MediaGroup(self.requests).send(
+        return MediaGroup(self.requests).send(
             document_paths=document_paths,
             caption=caption,
             media_type=media_type,

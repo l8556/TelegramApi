@@ -283,14 +283,15 @@ def made_docs(monkeypatch):
 
 
 def make_telegram(server, tmp_path, **kwargs):
+    """
+    Returns a Telegram whose Bot API is the local server: its address is given as api_host.
+    """
     params = dict(
         token=TOKEN, chat_id=CHAT_ID, tmp_dir=str(tmp_path),
-        timeout=(5, 10), max_request_attempts=2, interval=0, max_send_time=60
+        timeout=(5, 10), max_request_attempts=2, interval=0, max_send_time=60, api_host=server.url
     )
     params.update(kwargs)
-    tg = Telegram(**params)
-    tg.requests.tg_host = server.url
-    return tg
+    return Telegram(**params)
 
 
 def record_post_results(tg):
@@ -480,11 +481,15 @@ def test_message_is_sent_as_urlencoded_form(server, tmp_path):
 
 
 def test_long_message_is_sent_as_document(server, tmp_path):
-    text = 'строка отчёта\n' * 400  # 5600 characters: longer than Config.MAX_MESSAGE_LENGTH
+    """
+    A message over Config.MAX_MESSAGE_LENGTH goes as the document message.txt, uploaded from memory: nothing is
+    written to tmp_dir. Its caption is the start of the message as plain text, so the request has no parse_mode.
+    """
+    text = 'строка *отчёта_1\n' * 400  # 6800 characters: longer than Config.MAX_MESSAGE_LENGTH
     tg = make_telegram(server, tmp_path)
     results = record_post_results(tg)
 
-    tg.send_message(text)
+    assert tg.send_message(text) is True
 
     assert results == [True]
     assert len(server.requests) == 1
@@ -492,24 +497,22 @@ def test_long_message_is_sent_as_document(server, tmp_path):
     assert request.path == f'/bot{TOKEN}/sendDocument'
     check_body_framing(request)
     fields = parse_multipart(request)
-    assert list(fields) == ['chat_id', 'caption', 'parse_mode', 'document']
+    assert list(fields) == ['chat_id', 'caption', 'document']
     assert fields['document'].filename == 'message.txt'
-    # The line ends are checked by test_long_message_document_keeps_line_ends
-    assert fields['document'].data.replace(b'\r\n', b'\n') == text.encode('utf-8')
+    assert fields['document'].data == text.encode('utf-8')
     assert fields['caption'].data == text[:1000].encode('utf-8')
-    assert not (tmp_path / 'message.txt').exists(), 'the temporary message.txt was not deleted'
+    assert os.listdir(str(tmp_path)) == [], 'the message was written to tmp_dir'
 
 
-@pytest.mark.xfail(
-    os.linesep != '\n', raises=AssertionError, strict=True,
-    reason="Message.make_doc writes in text mode without newline='': on Windows every LF of the message becomes "
-           "CRLF in message.txt, so the document differs from the message (and from its caption)"
-)
-def test_long_message_document_keeps_line_ends(server, tmp_path):
-    text = 'строка отчёта\n' * 400
+@pytest.mark.parametrize('newline', ['\n', '\r\n'], ids=['LF', 'CRLF'])
+def test_long_message_document_keeps_line_ends(server, tmp_path, newline):
+    """
+    The document has the bytes of the message: on Windows an LF of the message is not sent as CRLF.
+    """
+    text = ('строка отчёта' + newline) * 400
     tg = make_telegram(server, tmp_path)
 
-    tg.send_message(text)
+    assert tg.send_message(text) is True
 
     assert len(server.requests) == 1
     assert parse_multipart(server.requests[0])['document'].data == text.encode('utf-8')
@@ -1111,12 +1114,16 @@ def test_media_group_deletes_full_caption_file_after_sending(server, tmp_path, d
     assert not os.path.exists(made_docs[0]), f"{made_docs[0]} is left behind"
 
 
-@pytest.mark.xfail(
-    raises=AssertionError, strict=True,
-    reason='Document.prepare never compresses a file: "not isdir(path) or ..." returns every file as is, so a file '
-           'over MAX_DOCUMENT_SIZE is uploaded uncompressed'
-)
+def unzip(data):
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        return {name: archive.read(name) for name in archive.namelist()}
+
+
 def test_document_over_max_size_is_sent_as_zip(server, tmp_path, monkeypatch):
+    """
+    The archive is written into a private directory inside tmp_dir, streamed from there, and the directory
+    is removed after the send.
+    """
     monkeypatch.setattr(Document, '_MAX_DOCUMENT_SIZE', 1024)
     tg_tmp = tmp_path / 'tg_tmp'
     tg_tmp.mkdir()
@@ -1125,10 +1132,169 @@ def test_document_over_max_size_is_sent_as_zip(server, tmp_path, monkeypatch):
     tg = make_telegram(server, tmp_path, tmp_dir=str(tg_tmp))
     results = record_post_results(tg)
 
-    tg.send_document(path)
+    assert tg.send_document(path) is True
 
     assert results == [True]
+    check_body_framing(server.requests[0])
     document = parse_multipart(server.requests[0])['document']
     assert document.filename == 'x2t.log.zip'
-    with zipfile.ZipFile(io.BytesIO(document.data)) as archive:
-        assert {name: archive.read(name) for name in archive.namelist()} == {'x2t.log': content}
+    assert unzip(document.data) == {'x2t.log': content}
+    assert os.listdir(str(tg_tmp)) == [], 'the archive was left in tmp_dir'
+
+
+def test_directory_is_sent_as_zip(server, tmp_path):
+    """
+    A directory cannot be uploaded: it goes as <name>.zip. A 502 comes first, so the archive is uploaded twice
+    and must still be there for the retry. Afterwards nothing is left in tmp_dir.
+    """
+    contents = {'summary.csv': b'file;status\r\n', 'logs/x2t.log': os.urandom(200 * 1024)}
+    for name, content in contents.items():
+        write_file(tmp_path / 'reports' / name, content)
+    tg_tmp = tmp_path / 'tg_tmp'
+    tg_tmp.mkdir()
+    server.responses.append((502, 'text/html', b'<html>502 Bad Gateway</html>'))
+    tg = make_telegram(server, tmp_path, tmp_dir=str(tg_tmp))
+
+    assert tg.send_document(str(tmp_path / 'reports'), caption='reports') is True
+
+    assert [request.path for request in server.requests] == [f'/bot{TOKEN}/sendDocument'] * 2
+    assert server.requests[0].body == server.requests[1].body
+    document = parse_multipart(server.requests[1])['document']
+    assert document.filename == 'reports.zip'
+    assert unzip(document.data) == contents
+    assert os.listdir(str(tg_tmp)) == [], 'the archive was left in tmp_dir'
+    assert tg.last_error is None
+
+
+@pytest.mark.parametrize('kind, reason', [('missing', 'the file does not exist'), ('empty', 'the file is empty')])
+def test_file_that_cannot_be_sent_is_skipped_without_a_request(server, tmp_path, capsys, kind, reason):
+    """
+    send_document of a file that is missing or empty does not raise and does not ask Telegram, which would
+    refuse an empty file: one line names the file, the result is False and last_error has the reason.
+    """
+    path = tmp_path / 'errors.log'
+    if kind == 'empty':
+        path.write_bytes(b'')
+    tg = make_telegram(server, tmp_path)
+
+    assert tg.send_document(str(path), caption='errors') is False
+
+    assert server.requests == []
+    assert log_lines(capsys.readouterr().out) == [f"|WARNING| File skipped: {path}: {reason}"]
+    assert tg.last_error == f"File skipped: {path}: {reason}"
+
+
+PARSE_ERROR_BODY = (
+    b'{"ok":false,"error_code":400,"description":"Bad Request: can\'t parse entities: '
+    b'Can\'t find end of the entity starting at byte offset 3"}'
+)
+PARSE_ERROR = "HTTP 400: Bad Request: can't parse entities: Can't find end of the entity starting at byte offset 3"
+
+
+def test_message_that_telegram_cannot_parse_is_sent_again_as_plain_text(server, tmp_path, capsys):
+    """
+    The default parse mode is Markdown, and 'Bug_12345.docx' has a '_' without its pair: the Bot API answers
+    400 "can't parse entities". The same text is then sent once more without parse_mode and arrives.
+    """
+    text = 'Bug_12345.docx: conversion failed & 50% done'
+    server.responses.append((400, 'application/json', PARSE_ERROR_BODY))
+    tg = make_telegram(server, tmp_path)
+    results = record_post_results(tg)
+
+    assert tg.send_message(text) is True
+
+    assert results == [False, True]
+    assert [request.path for request in server.requests] == [MESSAGE_PATH] * 2
+    assert [
+        parse_qs(request.body.decode('ascii'), keep_blank_values=True, strict_parsing=True)
+        for request in server.requests
+    ] == [
+        {'chat_id': [CHAT_ID], 'text': [text], 'parse_mode': ['Markdown']},
+        {'chat_id': [CHAT_ID], 'text': [text]},
+    ]
+    assert log_lines(capsys.readouterr().out) == [
+        f"|WARNING| Telegram rejected 'sendMessage': {PARSE_ERROR}",
+        "|WARNING| Telegram could not parse the markup of the text: 'sendMessage' is sent again as plain text",
+    ]
+    assert tg.last_error is None
+
+
+def test_document_whose_caption_telegram_cannot_parse_is_sent_again_as_plain_text(server, tmp_path, capsys):
+    """
+    The file is opened once and uploaded whole with both requests: the second request differs only in that it
+    has no parse_mode field.
+    """
+    content = os.urandom(300 * 1024)
+    path = write_file(tmp_path / 'full_report.csv', content)
+    server.responses.append((400, 'application/json', PARSE_ERROR_BODY))
+    tg = make_telegram(server, tmp_path)
+
+    assert tg.send_document(path, caption='full_report.csv: 3 files failed') is True
+
+    assert [request.path for request in server.requests] == [f'/bot{TOKEN}/sendDocument'] * 2
+    first, second = (parse_multipart(request) for request in server.requests)
+    assert list(first) == ['chat_id', 'caption', 'parse_mode', 'document']
+    assert list(second) == ['chat_id', 'caption', 'document']
+    assert first['parse_mode'].data == b'Markdown'
+    for fields in (first, second):
+        assert fields['caption'].data == b'full_report.csv: 3 files failed'
+        assert fields['document'].filename == 'full_report.csv'
+        assert fields['document'].data == content
+    assert log_lines(capsys.readouterr().out) == [
+        f"|WARNING| Telegram rejected 'sendDocument' with files: full_report.csv: {PARSE_ERROR}",
+        "|WARNING| Telegram could not parse the markup of the text: 'sendDocument' is sent again as plain text",
+    ]
+    assert tg.last_error is None
+    os.remove(path)  # On Windows a file that is still open cannot be removed
+
+
+def test_plain_text_is_sent_without_parse_mode(server, tmp_path):
+    text = 'Failed: test_login.docx *'
+    path = write_file(tmp_path / 'report.csv')
+    tg = make_telegram(server, tmp_path)
+
+    assert tg.send_message(text, parse_mode='') is True
+    assert tg.send_document(path, caption=text, parse_mode='') is True
+
+    message, document = server.requests
+    assert parse_qs(message.body.decode('ascii'), strict_parsing=True) == {'chat_id': [CHAT_ID], 'text': [text]}
+    assert list(parse_multipart(document)) == ['chat_id', 'caption', 'document']
+
+
+def test_send_returns_false_and_last_error_tells_why(server, tmp_path, capsys):
+    """
+    The public methods return what post() found out, and last_error keeps the reason until the next send.
+    """
+    path = write_file(tmp_path / 'report.csv')
+    refusal = (400, 'application/json', b'{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}')
+    server.responses.extend([refusal, refusal])
+    tg = make_telegram(server, tmp_path)
+    assert tg.is_configured is True and tg.last_error is None
+
+    assert tg.send_message('report') is False
+    assert tg.last_error == 'HTTP 400: Bad Request: chat not found'
+
+    assert tg.send_document(path, caption='report') is False
+    assert tg.last_error == 'HTTP 400: Bad Request: chat not found'
+
+    assert tg.send_message('report') is True
+    assert tg.last_error is None
+
+    assert len(server.requests) == 3
+    assert log_lines(capsys.readouterr().out) == [
+        "|WARNING| Telegram rejected 'sendMessage': HTTP 400: Bad Request: chat not found",
+        "|WARNING| Telegram rejected 'sendDocument' with files: report.csv: HTTP 400: Bad Request: chat not found",
+    ]
+
+
+def test_api_host_of_config_is_used_by_a_telegram_made_after_it_was_set(server, tmp_path, monkeypatch):
+    """
+    Config.API_HOST is read when the object is created: pointing it at a local server is enough, and the token
+    does not go to the address that Config had at import.
+    """
+    monkeypatch.setattr(request_module.Config, 'API_HOST', server.url + '/')
+    tg = Telegram(token=TOKEN, chat_id=CHAT_ID, tmp_dir=str(tmp_path), timeout=(5, 10), interval=0)
+
+    assert tg.send_message('report') is True
+
+    assert [request.path for request in server.requests] == [MESSAGE_PATH]
