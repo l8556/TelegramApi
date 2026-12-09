@@ -5,8 +5,8 @@
 
 version: 2
 updates:
-  - package-ecosystem: "uv" # See documentation for possible values
-    directory: "/" # Location of package manifests
+  - package-ecosystem: "uv"  # See documentation for possible values
+    directory: "/"  # Location of package manifests
     schedule:
       interval: daily
       time: "08:00"
@@ -15,8 +15,8 @@ updates:
     allow:
       - dependency-type: direct
       - dependency-type: indirect
-  - package-ecosystem: gitsubmodule
+  - package-ecosystem: github-actions  # The actions of .github/workflows
     directory: "/"
     schedule:
-      interval: "daily"
+      interval: weekly
     open-pull-requests-limit: 10

@@ -1,6 +1,8 @@
 name: Linting
 on:
   - pull_request
+permissions:
+  contents: read
 jobs:
   yamllint:
     name: Yamllint
@@ -8,11 +10,7 @@ jobs:
     steps:
       - uses: actions/checkout@v2
       - name: Yamllint
-        uses: karancode/yamllint-github-action@master
-        with:
-          yamllint_comment: true
-        env:
-          GITHUB_ACCESS_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pipx run yamllint .
   markdownlint:
     name: markdownlint
     runs-on: ubuntu-latest
@@ -23,5 +21,5 @@ jobs:
           node-version: 'lts/*'
       - name: Check markdown files using `markdownlint`
         run: |
-          npm install -g markdownlint-cli
+          npm install -g markdownlint-cli@0.50.1
           markdownlint *.md
