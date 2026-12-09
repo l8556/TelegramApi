@@ -2,10 +2,9 @@
 import os
 import json
 from os.path import join, isdir
-from io import open as io_open
-from codecs import open as codecs_open
 
-from telegram.utils import Str
+from . import Str
+from .log import log
 
 from shutil import rmtree
 from zipfile import ZipFile
@@ -24,18 +23,21 @@ class File:
         :param delete:  Deleting files after compression.
         """
         if not os.path.exists(path):
-            return print(f'[bold red]|COMPRESS WARNING| Path for compression does not exist: {path}')
+            return log(f'|COMPRESS WARNING| Path for compression does not exist: {path}', style='bold red')
 
         _archive_path = archive_path or join(
             os.path.dirname(path) if os.path.isfile(path) else path,
             f"{os.path.basename(Str.delete_last_slash(path))}.zip"
         )
 
-        os.makedirs(os.path.dirname(_archive_path), exist_ok=True)
+        archive_dir = os.path.dirname(_archive_path)
+
+        if archive_dir:  # An archive in the current directory has no directory part
+            os.makedirs(archive_dir, exist_ok=True)
 
         with ZipFile(_archive_path, 'w') as _zip:
             if os.path.isdir(path):
-                print(f'[green]|INFO| Compressing dir: {path}')
+                log(f'|INFO| Compressing dir: {path}', style='green')
                 exceptions = File.EXCEPTIONS + [f"{os.path.basename(_archive_path)}"]
 
                 for file in File.get_paths(path):
@@ -46,7 +48,7 @@ class File:
                     File.delete([join(path, obj) for obj in os.listdir(path) if obj != os.path.basename(_archive_path)])
 
             else:
-                print(f'[green]|INFO| Compressing file: {path}')
+                log(f'|INFO| Compressing file: {path}', style='green')
                 _zip.write(path, os.path.basename(Str.delete_last_slash(path)), compress_type=compress_type)
                 File.delete(path) if delete else ...
 
@@ -55,29 +57,82 @@ class File:
         """
         Deletes the specified file or directory. Supports single or multiple paths.
 
+        Stars at the end of a path are dropped. A directory given as 'dir/*' (the star after a path separator)
+        is emptied and kept, a directory given in any other way is deleted with its contents.
+
         :param path: Path(s) to the file(s) or directory(ies) to delete. Can be a string, tuple, or list.
         :param stdout: If True, prints a message to standard output upon successful deletion. Default is False.
         :param stderr: If True, prints an error message to standard error if the path is invalid or the deletion fails. Default is False.
         :return: None
         """
         if not path:
-            return print(f"[red]|DELETE ERROR| Path should be string, tuple or list not {path}") if stderr else None
+            if stderr:
+                log(f"|DELETE ERROR| Path should be string, tuple or list not {path}", stderr=True)
+            return
 
         for _path in [path] if isinstance(path, str) else path:
             object_path = _path.rstrip("*")
             if not os.path.exists(object_path):
-                print(f"[bold red]|DELETE WARNING| File not exist: {object_path}") if stderr else ...
+                if stderr:
+                    log(f"|DELETE WARNING| File not exist: {object_path}", style='bold red', stderr=True)
                 continue
 
-            if isdir(object_path):
-                rmtree(_path, ignore_errors=True)
+            separators = tuple(separator for separator in (os.sep, os.altsep) if separator)
+            contents_only = isdir(object_path) and _path != object_path and object_path.endswith(separators)
+
+            if contents_only:
+                File._empty_dir(object_path)
+            elif isdir(object_path):
+                rmtree(object_path, ignore_errors=True)
             else:
                 os.remove(object_path)
 
-            if stderr and os.path.exists(object_path):
-                print(f"[bold red]|DELETE WARNING| Is not deleted: {_path}")
+            if File._exists(object_path, contents_only):
+                if stderr:
+                    log(f"|DELETE WARNING| Is not deleted: {_path}", style='bold red', stderr=True)
             elif stdout:
-                print(f'[green]|INFO| Deleted: {_path}')
+                log(f'|INFO| Deleted: {_path}', style='green')
+
+    @staticmethod
+    def _empty_dir(dir_path: str) -> None:
+        """
+        Deletes everything inside the directory and keeps the directory. Like rmtree with ignore_errors,
+        it skips what cannot be deleted.
+
+        :param dir_path: Path to the directory.
+        """
+        try:
+            names = os.listdir(dir_path)
+        except OSError:
+            return
+
+        for name in names:
+            object_path = join(dir_path, name)
+
+            if isdir(object_path) and not os.path.islink(object_path):
+                rmtree(object_path, ignore_errors=True)
+            else:
+                try:
+                    os.remove(object_path)
+                except OSError:
+                    pass
+
+    @staticmethod
+    def _exists(object_path: str, contents_only: bool) -> bool:
+        """
+        Tells whether something is left of a deleted object: the object itself, or the contents of a directory
+        that was to be emptied.
+
+        :param object_path: Path to the file or directory.
+        :param contents_only: True for a directory that was emptied and kept.
+        """
+        if not contents_only:
+            return os.path.exists(object_path)
+
+        try:
+            return bool(os.listdir(object_path))
+        except OSError:
+            return True
 
     @staticmethod
     def get_paths(dir_path: str) -> list:
@@ -98,7 +153,7 @@ class File:
         :param encoding: The encoding of the file. Default is "utf_8_sig".
         :return: The contents of the JSON file.
         """
-        with codecs_open(path_to_json, mode="r", encoding=encoding) as file:
+        with open(path_to_json, mode="r", encoding=encoding) as file:
             return json.load(file)
 
     @staticmethod
@@ -110,5 +165,5 @@ class File:
         :param encoding: The encoding of the file. Default is 'utf-8'.
         :return: The contents of the file.
         """
-        with io_open(file_path, 'r', encoding=encoding) as file:
+        with open(file_path, 'r', encoding=encoding) as file:
             return file.read()

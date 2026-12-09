@@ -346,7 +346,9 @@ def test_proxy_check_passes_timeout_and_returns_true(monkeypatch):
     proxies = {'http': 'http://user:pass@127.0.0.1:3128', 'https': 'http://user:pass@127.0.0.1:3128'}
 
     assert ProxyChecker.check(proxies) is True
-    assert calls == [((Config.API_HOST + '/',), {'proxies': proxies, 'timeout': Config.PROXY_CHECK_TIMEOUT})]
+    assert calls == [((Config.API_HOST + '/',), {
+        'proxies': proxies, 'timeout': Config.PROXY_CHECK_TIMEOUT, 'allow_redirects': False, 'stream': True
+    })]
 
 
 def test_proxy_check_reads_timeout_from_config(monkeypatch):
@@ -432,7 +434,9 @@ def test_proxy_check_returns_false_when_proxy_url_cannot_be_parsed(monkeypatch, 
 
     assert ProxyChecker.check(proxies) is False
     assert ProxyChecker.check(dict(proxies)) is False
-    assert calls == [{'proxies': proxies, 'timeout': Config.PROXY_CHECK_TIMEOUT}]
+    assert calls == [{
+        'proxies': proxies, 'timeout': Config.PROXY_CHECK_TIMEOUT, 'allow_redirects': False, 'stream': True
+    }]
 
 
 def test_proxy_configs_with_unparsable_proxy_url_are_empty(monkeypatch, capsys):
@@ -494,11 +498,19 @@ def test_proxy_check_through_requests_with_closed_proxy_port_returns_false(
         assert real_requests == [('127.0.0.1', closed_port)]
 
 
-def test_proxy_configs_through_requests_with_bracket_in_password_are_empty(real_requests, closed_port, monkeypatch):
+def test_proxy_configs_through_requests_with_bracket_in_password_reach_the_proxy(
+        real_requests, closed_port, monkeypatch
+):
+    """
+    Proxy percent-encodes the password: requests can parse the url and connects to the proxy.
+    """
     monkeypatch.setattr(Config, 'API_HOST', 'https://127.0.0.1:{}'.format(closed_port))
+    monkeypatch.setattr(Config, 'PROXY_CHECK_TIMEOUT', (0.5, 0.5))
+    errors = spy_on_proxy_check_post(monkeypatch)
 
     assert Proxy('user', 'pa[ss', '127.0.0.1', str(closed_port)).configs == {}
-    assert real_requests == []
+    assert len(errors) == 1 and isinstance(errors[0], rexc.RequestException)
+    assert real_requests == [('127.0.0.1', closed_port)]
 
 
 # MediaGroup

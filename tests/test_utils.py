@@ -1,26 +1,42 @@
 # -*- coding: utf-8 -*-
 """
-Unit tests for telegram/utils: Str.delete_last_slash and the File helpers
-(compress, delete, get_paths, read_json, read).
+Unit tests for telegram/utils: Str.delete_last_slash, Str.strip and the File helpers
+(compress, delete, get_paths, read_json, read), and for what the telegram package exports.
 
 Everything works inside tmp_path; archives are checked with zipfile.
-The File helpers print with the built-in print, so their messages are read with capsys.
+The File helpers print through telegram.utils.log.log: the lines of compress and the 'Deleted' line go to
+standard output, the warnings of delete to standard error. They are read with capsys.
 """
 import importlib
+import inspect
 import json
 import os
+import pathlib
+import re
+import warnings
 import zipfile
 
 import pytest
 
+import telegram
+from telegram.config import Config
 from telegram.utils import File
-from telegram.utils.Str import delete_last_slash
+from telegram.utils.Str import delete_last_slash, strip
 
 # telegram.utils exports the File class under the module's own name, so the module is taken from importlib
 file_module = importlib.import_module('telegram.utils.File')
 
 BACKSLASH = '\\'
 TEXT = 'Привет, мир'
+
+
+@pytest.fixture(autouse=True)
+def plain_console(monkeypatch):
+    """
+    Keeps rich from treating the captured output as a terminal: these variables would add ANSI codes to every line.
+    """
+    for name in ('FORCE_COLOR', 'TTY_COMPATIBLE', 'TTY_INTERACTIVE'):
+        monkeypatch.delenv(name, raising=False)
 
 
 def make_tree(root):
@@ -76,9 +92,25 @@ def test_delete_last_slash_turns_single_slash_into_empty_string():
     assert delete_last_slash('/') == ''
 
 
-@pytest.mark.xfail(strict=True, raises=IndexError, reason='delete_last_slash reads path[-1] and crashes on an empty string')
 def test_delete_last_slash_returns_empty_string_for_empty_string():
     assert delete_last_slash('') == ''
+
+
+# ---------------------------------------------------------------- Str.strip
+
+@pytest.mark.parametrize('value, expected', [
+    (None, ''),
+    ('', ''),
+    ('  ', ''),
+    ('\t\r\n', ''),
+    (' 10.0.0.1\n', '10.0.0.1'),
+    ('a b', 'a b'),
+    (3128, '3128'),
+    (0, '0'),
+    (False, 'False'),
+])
+def test_strip_returns_text_without_whitespace_around_it(value, expected):
+    assert strip(value) == expected
 
 
 # ---------------------------------------------------------------- File.compress: file
@@ -93,7 +125,8 @@ def test_compress_file_creates_zip_next_to_file(tmp_path, capsys):
         assert zf.namelist() == ['report.txt']
         assert zf.read('report.txt') == b'hello'
     assert src.is_file()
-    assert 'Compressing file: ' + str(src) in output(capsys)
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ('|INFO| Compressing file: {}\n'.format(src), '')
 
 
 def test_compress_file_to_explicit_archive_path_creates_missing_dirs(tmp_path):
@@ -138,8 +171,6 @@ def test_compress_file_uses_given_compress_type(tmp_path, compress_type):
         assert zf.read('report.txt') == b'hello ' * 100
 
 
-@pytest.mark.xfail(strict=True, raises=FileNotFoundError,
-                   reason="os.makedirs('') is called when the default archive dir is the current directory")
 def test_compress_relative_file_in_current_dir_creates_zip_next_to_it(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     make_file(tmp_path / 'report.txt')
@@ -147,10 +178,9 @@ def test_compress_relative_file_in_current_dir_creates_zip_next_to_it(tmp_path, 
     File.compress('report.txt')
 
     assert zip_names(tmp_path / 'report.txt.zip') == ['report.txt']
+    assert sorted(os.listdir(str(tmp_path))) == ['report.txt', 'report.txt.zip']
 
 
-@pytest.mark.xfail(strict=True, raises=FileNotFoundError,
-                   reason="os.makedirs('') is called for an archive_path without a directory part")
 def test_compress_to_archive_name_without_dir_creates_zip_in_current_dir(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     src = make_file(tmp_path / 'data' / 'report.txt')
@@ -158,6 +188,16 @@ def test_compress_to_archive_name_without_dir_creates_zip_in_current_dir(tmp_pat
     File.compress(str(src), 'out.zip')
 
     assert zip_names(tmp_path / 'out.zip') == ['report.txt']
+    assert sorted(os.listdir(str(tmp_path))) == ['data', 'out.zip']
+
+
+def test_compress_relative_dir_to_archive_name_without_dir(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    make_tree(tmp_path / 'logs')
+
+    File.compress('logs', 'logs.zip')
+
+    assert zip_names(tmp_path / 'logs.zip') == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt']
 
 
 # ---------------------------------------------------------------- File.compress: directory
@@ -172,7 +212,8 @@ def test_compress_dir_creates_zip_inside_dir_with_relative_names(tmp_path, capsy
     with zipfile.ZipFile(str(archive)) as zf:
         assert zf.read('sub/deep/c.txt') == b'C'
     assert (src / 'a.txt').is_file() and (src / 'sub' / 'deep' / 'c.txt').is_file()
-    assert 'Compressing dir: ' + str(src) in output(capsys)
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ('|INFO| Compressing dir: {}\n'.format(src), '')
 
 
 def test_compress_dir_with_trailing_slash_names_archive_after_dir(tmp_path):
@@ -249,7 +290,9 @@ def test_compress_missing_path_prints_warning_and_creates_nothing(tmp_path, caps
 
     assert File.compress(str(missing), str(archive)) is None
 
-    assert 'COMPRESS WARNING| Path for compression does not exist: ' + str(missing) in output(capsys)
+    captured = capsys.readouterr()
+    assert captured.out == '|COMPRESS WARNING| Path for compression does not exist: {}\n'.format(missing)
+    assert captured.err == ''
     assert not (tmp_path / 'out').exists()
     assert list(tmp_path.rglob('*.zip')) == []
 
@@ -294,15 +337,75 @@ def test_delete_removes_file_given_with_trailing_star(tmp_path):
     assert not src.exists()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="for a dir path ending with '*' rmtree gets the path with the '*' and deletes nothing")
-def test_delete_dir_with_trailing_star_removes_its_files(tmp_path):
+@pytest.mark.parametrize('tail', [os.sep + '*', '/*', os.sep + '**'], ids=['sep', 'slash', 'two-stars'])
+def test_delete_dir_with_trailing_star_removes_its_files(tmp_path, capsys, tail):
+    """
+    'dir/*' means what is inside the directory: the directory itself stays.
+    """
     src = make_tree(tmp_path / 'logs')
+    keep = make_file(tmp_path / 'logs.txt')
 
-    File.delete(str(src) + os.sep + '*')
+    File.delete(str(src) + tail, stdout=True, stderr=True)
 
     assert not (src / 'a.txt').exists()
     assert not (src / 'sub').exists()
+    assert src.is_dir() and os.listdir(str(src)) == []
+    assert keep.is_file()
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ('|INFO| Deleted: {}\n'.format(str(src) + tail), '')
+
+
+def test_delete_dir_with_star_right_after_its_name_removes_the_dir(tmp_path):
+    src = make_tree(tmp_path / 'logs')
+    keep = make_file(tmp_path / 'logs.txt')
+
+    File.delete(str(src) + '*')
+
+    assert not src.exists()
+    assert keep.is_file()
+
+
+def test_delete_empty_dir_with_trailing_star_keeps_it(tmp_path, capsys):
+    src = tmp_path / 'logs'
+    src.mkdir()
+
+    File.delete(str(src) + os.sep + '*', stderr=True)
+
+    assert src.is_dir()
+    assert output(capsys) == ''
+
+
+def test_delete_dir_with_trailing_star_reports_what_was_left(tmp_path, monkeypatch, capsys):
+    src = make_tree(tmp_path / 'logs')
+    monkeypatch.setattr(file_module, 'rmtree', lambda path, ignore_errors=False: None)
+
+    File.delete(str(src) + os.sep + '*', stdout=True, stderr=True)
+
+    assert not (src / 'a.txt').exists()
+    assert (src / 'sub' / 'b.txt').is_file()
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == '|DELETE WARNING| Is not deleted: {}\n'.format(str(src) + os.sep + '*')
+
+
+def test_delete_dir_with_trailing_star_goes_on_after_a_file_that_cannot_be_deleted(tmp_path, monkeypatch, capsys):
+    src = make_tree(tmp_path / 'logs')
+    make_file(src / 'b.txt')
+    real_remove = os.remove
+
+    def _remove(path):
+        if os.path.basename(path) == 'a.txt':
+            raise PermissionError(13, 'Permission denied')
+        real_remove(path)
+
+    monkeypatch.setattr(file_module.os, 'remove', _remove)
+
+    File.delete(str(src) + os.sep + '*', stdout=True, stderr=True)
+
+    assert os.listdir(str(src)) == ['a.txt']
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == '|DELETE WARNING| Is not deleted: {}\n'.format(str(src) + os.sep + '*')
 
 
 def test_delete_missing_path_is_silent_by_default(tmp_path, capsys):
@@ -369,8 +472,6 @@ def test_delete_with_stderr_reports_dir_that_was_not_deleted(tmp_path, monkeypat
     assert 'Deleted: ' not in out
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='with stderr=False a failed delete is still reported as "Deleted"')
 def test_delete_with_stdout_does_not_report_dir_that_was_not_deleted(tmp_path, monkeypatch, capsys):
     src = make_tree(tmp_path / 'logs')
     monkeypatch.setattr(file_module, 'rmtree', lambda path, ignore_errors=False: None)
@@ -378,15 +479,51 @@ def test_delete_with_stdout_does_not_report_dir_that_was_not_deleted(tmp_path, m
     File.delete(str(src), stdout=True)
 
     assert src.is_dir()
-    assert 'Deleted: ' not in output(capsys)
+    assert output(capsys) == ''
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='stderr=True messages are printed to standard output, not to standard error')
 def test_delete_with_stderr_prints_warning_to_standard_error(tmp_path, capsys):
-    File.delete(str(tmp_path / 'missing.txt'), stderr=True)
+    missing = tmp_path / 'missing.txt'
 
-    assert 'File not exist' in capsys.readouterr().err
+    File.delete(str(missing), stderr=True)
+
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ('', '|DELETE WARNING| File not exist: {}\n'.format(missing))
+
+
+def test_delete_prints_its_warnings_to_standard_error_and_the_rest_to_standard_output(tmp_path, monkeypatch, capsys):
+    deleted = make_file(tmp_path / 'a.txt')
+    kept = make_tree(tmp_path / 'logs')
+    missing = tmp_path / 'missing.txt'
+    monkeypatch.setattr(file_module, 'rmtree', lambda path, ignore_errors=False: None)
+
+    File.delete([str(deleted), str(kept), str(missing)], stdout=True, stderr=True)
+    File.delete([], stdout=True, stderr=True)
+
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == ['|INFO| Deleted: {}'.format(deleted)]
+    assert captured.err.splitlines() == [
+        '|DELETE WARNING| Is not deleted: {}'.format(kept),
+        '|DELETE WARNING| File not exist: {}'.format(missing),
+        '|DELETE ERROR| Path should be string, tuple or list not []',
+    ]
+
+
+def test_file_lines_have_no_markup_in_their_text(tmp_path, capsys):
+    """
+    The lines were printed with the builtin print: their rich markup, '[green]' or '[bold red]', came out as text.
+    """
+    src = make_tree(tmp_path / 'logs')
+
+    File.compress(str(src))
+    File.compress(str(src / 'a.txt'))
+    File.compress(str(tmp_path / 'missing'))
+    File.delete([str(src), str(tmp_path / 'missing')], stdout=True, stderr=True)
+    File.delete(None, stderr=True)
+
+    out = output(capsys).replace(str(tmp_path), '')
+    assert len(out.splitlines()) == 6
+    assert '[' not in out and ']' not in out
 
 
 @pytest.mark.parametrize('path', ['', [], (), None])
@@ -495,3 +632,138 @@ def test_read_keeps_utf8_bom_with_default_encoding(tmp_path):
     src.write_bytes(b'\xef\xbb\xbf' + b'123:abc')
 
     assert File.read(str(src)) == '﻿123:abc'
+
+
+@pytest.mark.parametrize('read', [File.read_json, File.read], ids=['read_json', 'read'])
+def test_reading_raises_no_warning(tmp_path, read):
+    """
+    codecs.open, which read_json used, is deprecated since Python 3.14.
+    """
+    src = make_file(tmp_path / 'proxy.json', '{}')
+
+    with warnings.catch_warnings():
+        warnings.simplefilter('error')
+        assert read(str(src)) in ({}, '{}')
+
+
+# ---------------------------------------------------------------- the lines of File go through log()
+
+def test_file_lines_go_to_the_log_handler(tmp_path, capsys):
+    received = []
+    telegram.set_log_handler(received.append)
+    src = make_tree(tmp_path / 'logs')
+    missing = str(tmp_path / 'missing')
+
+    File.compress(str(src))
+    File.compress(missing)
+    File.delete([str(src), missing], stdout=True, stderr=True)
+
+    assert received == [
+        '|INFO| Compressing dir: {}'.format(src),
+        '|COMPRESS WARNING| Path for compression does not exist: {}'.format(missing),
+        '|INFO| Deleted: {}'.format(src),
+        '|DELETE WARNING| File not exist: {}'.format(missing),
+    ]
+    assert output(capsys) == ''
+
+
+# ---------------------------------------------------------------- the telegram package
+
+@pytest.mark.parametrize('name, module', [
+    ('Telegram', 'telegram.telegram'),
+    ('Proxy', 'telegram.Proxy.Proxy'),
+    ('ProxyFile', 'telegram.Proxy.ProxyFile'),
+    ('Config', 'telegram.config'),
+    ('TelegramRequests', 'telegram.Send.tools.telegram_request'),
+    ('set_log_handler', 'telegram.utils.log'),
+])
+def test_package_exports_name_of_its_module(name, module):
+    assert getattr(telegram, name) is getattr(importlib.import_module(module), name)
+
+
+def test_names_can_be_imported_from_the_package():
+    from telegram import Telegram, Proxy, ProxyFile, Config, TelegramRequests, set_log_handler
+
+    assert all(callable(name) for name in (Telegram, Proxy, ProxyFile, Config, TelegramRequests, set_log_handler))
+
+
+@pytest.mark.parametrize('name, value', [('MAX_MEDIA_GROUP_SIZE', 45000000), ('PROXY_RECHECK_TIME', 60)])
+def test_config_value(name, value):
+    assert getattr(Config, name) == value
+    assert getattr(Config(), name) == value
+
+
+PACKAGE_DIR = os.path.dirname(telegram.__file__)
+# The modules of Proxy, Auth and utils, and config.py and __init__.py of the package itself
+OWN_SOURCES = sorted(
+    str(path) for path in pathlib.Path(PACKAGE_DIR).glob('**/*.py')
+    if path.parent.name in ('Proxy', 'Auth', 'utils')
+    or (str(path.parent) == PACKAGE_DIR and path.name in ('__init__.py', 'config.py'))
+)
+
+
+def test_own_sources_are_found():
+    names = {os.path.basename(path) for path in OWN_SOURCES}
+
+    assert names >= {
+        '__init__.py', 'config.py', 'Proxy.py', 'ProxyFile.py', 'ProxyChecker.py', 'Auth.py', 'File.py', 'Str.py',
+        'log.py',
+    }
+    assert names.isdisjoint({'telegram.py', 'telegram_request.py', 'Message.py', 'Document.py', 'MediaGroup.py'})
+
+
+@pytest.mark.parametrize('path', OWN_SOURCES, ids=lambda path: os.path.relpath(path, PACKAGE_DIR))
+def test_module_imports_the_package_relatively(path):
+    """
+    File.py imported its own package by its name: 'from telegram.utils import Str'.
+    """
+    source = pathlib.Path(path).read_text(encoding='utf-8')
+
+    assert re.findall(r'^\s*(?:from|import)\s+telegram\b.*$', source, flags=re.MULTILINE) == []
+
+
+@pytest.mark.parametrize('module', [
+    'telegram.Proxy.Proxy', 'telegram.Proxy.ProxyFile', 'telegram.Proxy.ProxyChecker', 'telegram.Auth.Auth',
+    'telegram.utils.File',
+])
+def test_module_prints_only_through_log(module):
+    """
+    No builtin print, no rich print and no rich markup in a text: every line goes through telegram.utils.log.log.
+    """
+    source = inspect.getsource(importlib.import_module(module))
+
+    assert re.findall(r'\bprint\s*\(|\bimport\s+print\b', source) == []
+    assert re.findall(r'\[/?(?:bold |italic )?(?:red|green|cyan|yellow|blue|magenta|bold|italic)\]', source) == []
+    assert 'log(' in source or module.endswith('.Proxy')
+
+
+# ---------------------------------------------------------------- File: more of delete and the styles of the lines
+
+@pytest.mark.parametrize('separator', [os.sep, '/'], ids=['sep', 'slash'])
+def test_delete_dir_with_trailing_separator_and_no_star_removes_the_dir(tmp_path, separator):
+    src = make_tree(tmp_path / 'logs')
+
+    File.delete(str(src) + separator)
+
+    assert not src.exists()
+
+
+def test_file_lines_have_their_styles(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(file_module, 'log', lambda text, **kwargs: calls.append((text.split('|')[1], kwargs)))
+    src = make_tree(tmp_path / 'logs')
+
+    File.compress(str(src))
+    File.compress(str(src / 'a.txt'))
+    File.compress(str(tmp_path / 'missing'))
+    File.delete([str(src), str(tmp_path / 'missing')], stdout=True, stderr=True)
+    File.delete(None, stderr=True)
+
+    assert calls == [
+        ('INFO', {'style': 'green'}),
+        ('INFO', {'style': 'green'}),
+        ('COMPRESS WARNING', {'style': 'bold red'}),
+        ('INFO', {'style': 'green'}),
+        ('DELETE WARNING', {'style': 'bold red', 'stderr': True}),
+        ('DELETE ERROR', {'stderr': True}),
+    ]

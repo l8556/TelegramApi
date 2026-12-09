@@ -1,33 +1,56 @@
 # -*- coding: utf-8 -*-
 """
-Unit tests of telegram/Proxy: Proxy.configs, ProxyFile (finding proxy.json, reading and validating it, the caches
-of paths and configs) and the per-proxy cache of ProxyChecker.check.
+Unit tests of telegram/Proxy: the urls of Proxy, ProxyFile (finding proxy.json, what its values mean, files that
+cannot be used) and ProxyChecker.check (the request it makes, the errors it takes, how long it remembers a result).
 
 The real home is never touched: ProxyFile._default_proxy_file points into tmp_path in every test.
 Nothing goes to the network: the post of ProxyChecker is replaced in every test, and requests refuses any request.
+The few tests with the real_post fixture let requests work, with 127.0.0.1 as the only host. The clock of
+ProxyChecker is a fake one: no test waits.
 """
+import base64
 import codecs
+import http.client
 import importlib
 import json
+import os
 import pathlib
+import re
+import socket
+import threading
+from types import SimpleNamespace
 
 import pytest
 import requests
+import urllib3
 from requests import exceptions as rexc
+from requests.adapters import HTTPAdapter
+from requests.utils import get_auth_from_url, select_proxy
+from urllib3.util import connection as urllib3_connection
+from urllib3.util import parse_url
 
-from telegram import Proxy, ProxyFile
+from conftest import TOKEN, CHAT_ID, REAL_GET_PROXIES
+from telegram import Proxy, ProxyFile, Telegram
+from telegram.config import Config
 from telegram.Proxy.ProxyChecker import ProxyChecker
+from telegram.Send.tools import TelegramRequests
 from telegram.utils import File
 
 proxy_file_module = importlib.import_module('telegram.Proxy.ProxyFile')
 proxy_checker_module = importlib.import_module('telegram.Proxy.ProxyChecker')
+request_module = importlib.import_module('telegram.Send.tools.telegram_request')
 
 CONFIG = {'login': 'user', 'password': 'secret', 'ip': '10.0.0.1', 'port': '3128'}
 PROXY_URL = 'http://user:secret@10.0.0.1:3128'
 PROXIES = {'http': PROXY_URL, 'https': PROXY_URL}
+NO_AUTH_URL = 'http://10.0.0.1:3128'
 KEYS = ['login', 'password', 'ip', 'port']
-NOT_FOUND = 'Proxy configuration file not found'
-UNREACHABLE = '|ERROR| Unable to access the proxy server. Check configs.'
+API_URL = 'https://api.telegram.org/bot{}/sendMessage'.format(TOKEN)
+REAL_POST = proxy_checker_module.post
+REAL_SESSION_REQUEST = requests.sessions.Session.request
+# What a percent-encoded login or password may consist of: nothing that ends or splits the url
+ENCODED = r'[A-Za-z0-9._~%-]*'
+SPECIAL = ['/', '#', '?', '%', '[', ']', '@', ':', ' ', '\\', '+', '&', '=', '"', "'", '<', '>', '|', '^', '`', '\t']
 
 
 def _refuse(*args, **kwargs):
@@ -41,6 +64,15 @@ def no_network(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def plain_console(monkeypatch):
+    """
+    Keeps rich from treating the captured output as a terminal: these variables would add ANSI codes to every line.
+    """
+    for name in ('FORCE_COLOR', 'TTY_COMPATIBLE', 'TTY_INTERACTIVE'):
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def default_file(tmp_path, monkeypatch):
     """
     Points the default proxy file into tmp_path. The file does not exist until a test writes it.
@@ -50,24 +82,71 @@ def default_file(tmp_path, monkeypatch):
     return path
 
 
-class FakePost(object):
+class FakeClock(object):
     """
-    Stands in for the post of ProxyChecker: records the proxies of every call and fails for the proxy urls in `failing`.
+    Stands in for time.monotonic of ProxyChecker.
     """
 
     def __init__(self):
-        self.calls = []
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    fake = FakeClock()
+    monkeypatch.setattr(proxy_checker_module, 'time', SimpleNamespace(monotonic=fake.monotonic))
+    return fake
+
+
+class FakeResponse(object):
+    """
+    The answer of the fake post. It tells whether it was closed, and reading its body fails the test.
+    """
+
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+    @property
+    def content(self):
+        raise AssertionError('The check read the body of the answer')
+
+    text = content
+
+
+class FakePost(object):
+    """
+    Stands in for the post of ProxyChecker: records every call and fails for the proxy urls in `failing`.
+    Every call takes `duration` seconds of the fake clock.
+    """
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.calls = []  # The proxies of every call
+        self.requests = []  # (url, keyword arguments) of every call
+        self.responses = []
         self.failing = set()
+        self.duration = 0
 
     def __call__(self, url, **kwargs):
         self.calls.append(dict(kwargs['proxies']))
+        self.requests.append((url, kwargs))
+        self.clock.now += self.duration
         if kwargs['proxies'].get('https') in self.failing:
-            raise rexc.ConnectionError('proxy refused')
+            # Like requests, the error names the proxy url with its password
+            raise rexc.ConnectionError('Unable to connect to proxy {}'.format(kwargs['proxies'].get('https')))
+        self.responses.append(FakeResponse())
+        return self.responses[-1]
 
 
 @pytest.fixture
-def checker_post(monkeypatch):
-    fake = FakePost()
+def checker_post(monkeypatch, clock):
+    fake = FakePost(clock)
     monkeypatch.setattr(proxy_checker_module, 'post', fake)
     return fake
 
@@ -109,6 +188,107 @@ def json_reads(monkeypatch):
     return paths
 
 
+@pytest.fixture
+def closed_port():
+    """
+    Port of 127.0.0.1 that nothing listens on.
+    """
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(('127.0.0.1', 0))
+    port = server.getsockname()[1]
+    server.close()
+    return port
+
+
+@pytest.fixture
+def real_post(no_network, monkeypatch):
+    """
+    Gives ProxyChecker the real requests.post back. The conftest lets it connect to 127.0.0.1 only.
+
+    :return: The list of (host, port) of every connection attempt.
+    """
+    monkeypatch.setattr(requests.sessions.Session, 'request', REAL_SESSION_REQUEST)
+    monkeypatch.setattr(proxy_checker_module, 'post', REAL_POST)
+    connections = []
+    create_connection = urllib3_connection.create_connection
+
+    def _create_connection(address, *args, **kwargs):
+        connections.append(tuple(address))
+        return create_connection(address, *args, **kwargs)
+
+    monkeypatch.setattr(urllib3_connection, 'create_connection', _create_connection)
+    return connections
+
+
+class LocalServer(object):
+    """
+    A server on 127.0.0.1 that stands in for the proxy and the API host. It takes one connection and answers
+    its requests with the given answers in turn (the last one for all later requests), recording their first lines.
+    """
+
+    def __init__(self, *answers):
+        self.answers = answers
+        self.requests = []
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.socket.bind(('127.0.0.1', 0))
+        self.socket.listen(1)
+        self.socket.settimeout(10)
+        self.port = self.socket.getsockname()[1]
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        try:
+            connection, _ = self.socket.accept()
+        except OSError:
+            return
+
+        with connection:
+            connection.settimeout(10)
+            data = b''
+            while True:
+                while b'\r\n\r\n' not in data:
+                    try:
+                        block = connection.recv(65536)
+                    except OSError:
+                        return
+                    if not block:
+                        return  # The client closed the connection
+                    data += block
+                head, _, data = data.partition(b'\r\n\r\n')
+                self.requests.append(head.split(b'\r\n')[0].decode('latin1'))
+                connection.sendall(self.answers[min(len(self.requests), len(self.answers)) - 1])
+
+    def close(self):
+        """
+        Waits until the connection is closed by the client, then stops listening.
+        """
+        self.thread.join(10)
+        self.socket.close()
+
+
+@pytest.fixture
+def local_server():
+    servers = []
+
+    def _start(*answers):
+        servers.append(LocalServer(*answers))
+        return servers[-1]
+
+    yield _start
+    for server in servers:
+        server.socket.close()
+        server.thread.join(10)
+
+
+@pytest.fixture
+def real_wiring(monkeypatch):
+    """
+    Puts the real TelegramRequests._get_proxies back: Telegram() looks for the proxy file and checks its proxy.
+    """
+    monkeypatch.setattr(TelegramRequests, '_get_proxies', REAL_GET_PROXIES)
+
+
 def write_json(path, data, bom=False):
     path = pathlib.Path(str(path))
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -120,7 +300,7 @@ def write_json(path, data, bom=False):
 def write_text(path, text):
     path = pathlib.Path(str(path))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(text.encode('utf-8'))
+    path.write_bytes(text if isinstance(text, bytes) else text.encode('utf-8'))
     return str(path)
 
 
@@ -128,6 +308,38 @@ def config_with(**changes):
     config = dict(CONFIG)
     config.update(changes)
     return config
+
+
+def config_without(*keys):
+    return {key: value for key, value in CONFIG.items() if key not in keys}
+
+
+def lines(capsys):
+    """
+    The exact lines printed to stdout: log() does not wrap, so every message is one line. Nothing goes to stderr.
+    """
+    captured = capsys.readouterr()
+    assert captured.err == ''
+    return captured.out.splitlines()
+
+
+def unreachable(kind='ConnectionError'):
+    return '|WARNING| Unable to access the proxy server ({}). Requests go without the proxy until it answers.'.format(
+        kind
+    )
+
+
+def not_found(path, default_file=None):
+    tail = 'The default file is used: {}'.format(default_file) if default_file else 'No proxy is used.'
+    return '|WARNING| Proxy configuration file not found: {}. {}'.format(path, tail)
+
+
+def not_used(path, reason):
+    return '|WARNING| Proxy configuration file {} is not used: {}'.format(path, reason)
+
+
+def basic(login, password):
+    return 'Basic ' + base64.b64encode('{}:{}'.format(login, password).encode('latin1')).decode('ascii')
 
 
 # Proxy
@@ -138,38 +350,165 @@ def test_proxy_keeps_its_parameters():
     assert (proxy.login, proxy.password, proxy.ip, proxy.port) == ('user', 'secret', '10.0.0.1', '3128')
 
 
-def test_proxy_configs_uses_one_url_for_http_and_https(check, capsys):
-    configs = Proxy('user', 'secret', '10.0.0.1', '3128').configs
+def test_proxy_urls_are_one_url_for_http_and_https_and_make_no_check(check):
+    assert Proxy('user', 'secret', '10.0.0.1', '3128').urls == {'http': PROXY_URL, 'https': PROXY_URL}
+    assert check.calls == []
 
-    assert configs == {'http': PROXY_URL, 'https': PROXY_URL}
+
+def test_proxy_urls_format_integer_port():
+    assert Proxy('user', 'secret', '10.0.0.1', 8080).urls['https'] == 'http://user:secret@10.0.0.1:8080'
+
+
+def test_proxy_urls_strip_ip_and_port():
+    assert Proxy('user', 'secret', ' 10.0.0.1\n', ' 3128 ').urls['https'] == PROXY_URL
+
+
+def test_proxy_urls_percent_encode_login_and_password():
+    urls = Proxy('dom\\user', 'p@ss:w/rd#1?', 'proxy.local', '80').urls
+
+    assert urls == {
+        'http': 'http://dom%5Cuser:p%40ss%3Aw%2Frd%231%3F@proxy.local:80',
+        'https': 'http://dom%5Cuser:p%40ss%3Aw%2Frd%231%3F@proxy.local:80',
+    }
+
+
+def assert_requests_takes_the_url_apart(url, login, password, host='10.0.0.1', port=3128):
+    """
+    Checks with the code of requests and urllib3 that the proxy url gives back the login, the password and
+    the address it was built from. No request is made.
+    """
+    assert re.match(r'http://{0}:{0}@[^@/?#\\]+$'.format(ENCODED), url), url
+    assert get_auth_from_url(url) == (login, password)
+    parsed = parse_url(url)
+    assert (parsed.scheme, parsed.host, parsed.port) == ('http', host, port)
+    assert select_proxy(API_URL, {'http': url, 'https': url}) == url
+    adapter = HTTPAdapter()
+    assert adapter.proxy_headers(url) == {'Proxy-Authorization': basic(login, password)}
+    manager = adapter.proxy_manager_for(url)
+    assert (manager.proxy.scheme, manager.proxy.host, manager.proxy.port) == ('http', host, port)
+    assert manager.proxy_headers == {'Proxy-Authorization': basic(login, password)}
+    adapter.close()
+
+
+@pytest.mark.parametrize('character', SPECIAL, ids=[repr(character) for character in SPECIAL])
+@pytest.mark.parametrize('place', ['start', 'middle', 'end'])
+def test_special_character_in_password_reaches_requests_unchanged(character, place):
+    password = {'start': '{}pass9', 'middle': 'pa{}ss9', 'end': 'pass9{}'}[place].format(character)
+
+    url = Proxy('user', password, '10.0.0.1', '3128').urls['https']
+
+    assert_requests_takes_the_url_apart(url, 'user', password)
+
+
+@pytest.mark.parametrize('character', SPECIAL, ids=[repr(character) for character in SPECIAL])
+def test_special_character_in_login_reaches_requests_unchanged(character):
+    login = 'us{}er'.format(character)
+
+    url = Proxy(login, 'secret', '10.0.0.1', '3128').urls['https']
+
+    assert_requests_takes_the_url_apart(url, login, 'secret')
+
+
+@pytest.mark.parametrize('password', [
+    'p%41ss', 'p%40ss', '%2F', '100%', '%%', 'a%zzb', ''.join(SPECIAL), u'pässwörd', u'\xa3\xff',
+], ids=['%41', '%40', '%2F', 'trailing-percent', 'two-percents', 'not-hex', 'all-special', 'latin-1', 'latin-1-end'])
+def test_password_is_not_decoded_or_cut(password):
+    url = Proxy('user', password, '10.0.0.1', '3128').urls['https']
+
+    assert_requests_takes_the_url_apart(url, 'user', password)
+
+
+def test_non_latin_credentials_are_in_the_url_in_full():
+    """
+    requests cannot put them into the Basic header (it encodes it as Latin-1), but the url itself is right.
+    """
+    url = Proxy(u'пользователь', u'пароль 中文', '10.0.0.1', '3128').urls['https']
+
+    assert re.match(r'http://{0}:{0}@10\.0\.0\.1:3128$'.format(ENCODED), url)
+    assert get_auth_from_url(url) == (u'пользователь', u'пароль 中文')
+    assert parse_url(url).host == '10.0.0.1'
+
+
+def test_lone_surrogate_in_password_does_not_raise():
+    url = Proxy('user', u'pa\ud800ss', '10.0.0.1', '3128').urls['https']
+
+    assert re.match(r'http://user:{}@10\.0\.0\.1:3128$'.format(ENCODED), url)
+
+
+@pytest.mark.parametrize('login', ['', None, '  ', '\t\n'], ids=['empty', 'None', 'spaces', 'whitespace'])
+@pytest.mark.parametrize('password', ['', None, ' ', 'secret'], ids=['empty', 'None', 'space', 'password'])
+def test_empty_login_gives_url_without_credentials(login, password):
+    url = Proxy(login, password, '10.0.0.1', '3128').urls['https']
+
+    assert url == NO_AUTH_URL
+    assert HTTPAdapter().proxy_headers(url) == {}
+
+
+@pytest.mark.parametrize('password', ['', None, '  '], ids=['empty', 'None', 'spaces'])
+def test_login_with_empty_password_is_kept(password):
+    url = Proxy('user', password, '10.0.0.1', '3128').urls['https']
+
+    assert url == 'http://user:@10.0.0.1:3128'
+    assert_requests_takes_the_url_apart(url, 'user', '')
+
+
+def test_numbers_as_login_and_password_are_text():
+    url = Proxy(0, 12345, '10.0.0.1', 3128).urls['https']
+
+    assert url == 'http://0:12345@10.0.0.1:3128'
+
+
+def test_login_and_password_keep_their_spaces():
+    url = Proxy(' user', 'secret ', '10.0.0.1', '3128').urls['https']
+
+    assert_requests_takes_the_url_apart(url, ' user', 'secret ')
+
+
+@pytest.mark.parametrize('ip, host', [
+    ('::1', '[::1]'),
+    ('2001:db8::10', '[2001:db8::10]'),
+    ('fe80::1%eth0', '[fe80::1%eth0]'),
+    ('::ffff:10.0.0.1', '[::ffff:10.0.0.1]'),
+    (' ::1 ', '[::1]'),
+])
+def test_ipv6_address_is_put_in_brackets(ip, host):
+    url = Proxy('user', 'secret', ip, '3128').urls['https']
+
+    assert url == 'http://user:secret@{}:3128'.format(host)
+    assert_requests_takes_the_url_apart(url, 'user', 'secret', host=host)
+
+
+def test_ipv6_address_without_credentials():
+    url = Proxy(None, None, '::1', 3128).urls['https']
+
+    assert url == 'http://[::1]:3128'
+    assert (parse_url(url).host, parse_url(url).port) == ('[::1]', 3128)
+
+
+@pytest.mark.parametrize('ip', ['[::1]', '10.0.0.1', 'proxy.local', 'localhost', '[2001:db8::10]', 'bad:host'])
+def test_other_addresses_stay_as_they_are(ip):
+    assert Proxy('user', 'secret', ip, '3128').urls['https'] == 'http://user:secret@{}:3128'.format(ip)
+
+
+def test_proxy_configs_are_the_urls_when_the_check_passes(check, capsys):
+    proxy = Proxy('user', 'p#ss', '10.0.0.1', '3128')
+
+    configs = proxy.configs
+
+    assert configs == proxy.urls
+    assert configs == {'http': 'http://user:p%23ss@10.0.0.1:3128', 'https': 'http://user:p%23ss@10.0.0.1:3128'}
     assert check.calls == [configs]
-    assert capsys.readouterr().out == ''
+    assert lines(capsys) == []
 
 
-def test_proxy_configs_formats_integer_port(check):
-    configs = Proxy('user', 'secret', '10.0.0.1', 8080).configs
-
-    assert configs == {'http': 'http://user:secret@10.0.0.1:8080', 'https': 'http://user:secret@10.0.0.1:8080'}
-
-
-def test_proxy_configs_puts_credentials_into_url_as_is(check):
-    """
-    Pins a known defect: the login and the password are not percent-encoded, so '#', '/', '?' or '[' in them
-    give a url that cannot be used.
-    """
-    configs = Proxy('dom\\user', 'p@ss:word', 'proxy.local', '80').configs
-
-    assert configs['https'] == 'http://dom\\user:p@ss:word@proxy.local:80'
-
-
-def test_proxy_configs_is_empty_and_prints_error_when_check_fails(check, capsys):
+def test_proxy_configs_are_empty_when_the_check_fails(check, capsys):
     check.result = False
 
     configs = Proxy('user', 'secret', '10.0.0.1', '3128').configs
 
     assert configs == {}
     assert check.calls == [PROXIES]
-    assert UNREACHABLE in capsys.readouterr().out
+    assert lines(capsys) == []  # The line is printed by the check that was made, not by Proxy
 
 
 def test_proxy_configs_asks_the_checker_on_every_access(check):
@@ -189,6 +528,41 @@ def test_proxy_configs_repeated_access_posts_once(checker_post):
     assert checker_post.calls == [PROXIES]
 
 
+def test_proxy_configs_of_unreachable_proxy_print_one_line_without_the_password(checker_post, capsys):
+    checker_post.failing.add(PROXY_URL)
+    proxy = Proxy('user', 'secret', '10.0.0.1', '3128')
+
+    assert (proxy.configs, proxy.configs) == ({}, {})
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == [unreachable()]
+
+
+def test_proxy_with_bracket_in_password_reaches_its_address(real_post, closed_port, monkeypatch, capsys):
+    """
+    Unquoted, a '[' in the password made urllib refuse the proxy url before any connection.
+    """
+    monkeypatch.setattr(Config, 'API_HOST', 'https://127.0.0.1:{}'.format(closed_port))
+
+    assert Proxy('user', 'pa[ss#1/', '127.0.0.1', closed_port).configs == {}
+    assert real_post == [('127.0.0.1', closed_port)]
+    assert lines(capsys) == [unreachable('ProxyError')]
+
+
+def test_proxy_with_credentials_that_requests_cannot_send_gives_no_configs(
+        real_post, closed_port, monkeypatch, capsys
+):
+    """
+    A login or a password outside Latin-1 does not fit into the Basic header of requests: the check fails
+    with a line, nothing is raised.
+    """
+    monkeypatch.setattr(Config, 'API_HOST', 'https://127.0.0.1:{}'.format(closed_port))
+
+    assert Proxy(u'пользователь', u'пароль-secret', '127.0.0.1', closed_port).configs == {}
+    out = capsys.readouterr().out
+    assert out.count('|WARNING| Unable to access the proxy server (') == 1
+    assert u'пароль' not in out and '%D0%BF' not in out
+
+
 # ProxyFile: finding the file
 
 def test_explicit_existing_path_is_used_before_default_file(tmp_path, default_file, capsys):
@@ -196,118 +570,135 @@ def test_explicit_existing_path_is_used_before_default_file(tmp_path, default_fi
     path = write_json(tmp_path / 'my_proxy.json', CONFIG)
 
     assert ProxyFile(path)._proxy_file == path
-    assert capsys.readouterr().out == ''
+    assert lines(capsys) == []
 
 
-def test_missing_explicit_path_falls_back_to_default_file_silently(tmp_path, default_file, capsys):
-    """
-    Pins a known defect: a proxy file that was asked for and does not exist is replaced by the default file
-    without a word.
-    """
+@pytest.mark.parametrize('convert', [pathlib.Path, pathlib.PurePath, os.fsencode], ids=['Path', 'PurePath', 'bytes'])
+def test_path_object_is_taken_as_explicit_path(tmp_path, default_file, capsys, convert):
+    write_json(default_file, config_with(ip='10.9.9.9'))
+    path = write_json(tmp_path / 'my_proxy.json', CONFIG)
+
+    proxy_file = ProxyFile(convert(path))
+
+    assert proxy_file._proxy_file == path
+    assert proxy_file.get_proxy().urls == PROXIES
+    assert lines(capsys) == []
+
+
+def test_missing_explicit_path_falls_back_to_default_file_with_a_warning(tmp_path, default_file, capsys):
+    write_json(default_file, CONFIG)
+    missing = str(tmp_path / 'missing.json')
+
+    assert ProxyFile(missing)._proxy_file == str(default_file)
+    assert lines(capsys) == [not_found(missing, str(default_file))]
+
+
+def test_missing_path_object_is_named_in_the_warning(tmp_path, default_file, capsys):
+    write_json(default_file, CONFIG)
+    missing = tmp_path / 'ci' / 'proxy.json'
+
+    assert ProxyFile(missing)._proxy_file == str(default_file)
+    assert lines(capsys) == [not_found(str(missing), str(default_file))]
+
+
+def test_missing_explicit_path_without_default_file_gives_none_and_warning(tmp_path, capsys):
+    missing = str(tmp_path / 'missing.json')
+
+    assert ProxyFile(missing)._proxy_file is None
+    assert lines(capsys) == [not_found(missing)]
+
+
+def test_missing_explicit_path_is_reported_once_per_path(tmp_path, capsys):
+    first, second = str(tmp_path / 'first.json'), str(tmp_path / 'second.json')
+
+    for path in (first, first, second, first, second):
+        assert ProxyFile(path).get_configs() == {}
+
+    assert lines(capsys) == [not_found(first), not_found(second)]
+
+
+def test_missing_explicit_path_is_reported_once_even_if_the_default_file_appears(tmp_path, default_file, capsys):
+    missing = str(tmp_path / 'missing.json')
+
+    assert ProxyFile(missing)._proxy_file is None
     write_json(default_file, CONFIG)
 
-    assert ProxyFile(str(tmp_path / 'missing.json'))._proxy_file == str(default_file)
-    assert capsys.readouterr().out == ''
-
-
-def test_missing_explicit_path_without_default_file_gives_none_and_message(tmp_path, capsys):
-    assert ProxyFile(str(tmp_path / 'missing.json'))._proxy_file is None
-    assert NOT_FOUND in capsys.readouterr().out
+    assert ProxyFile(missing)._proxy_file == str(default_file)
+    assert lines(capsys) == [not_found(missing)]
 
 
 @pytest.mark.parametrize('path', [None, ''], ids=['None', 'empty'])
-def test_no_path_uses_default_file(default_file, path):
+def test_no_path_uses_default_file(default_file, capsys, path):
     write_json(default_file, CONFIG)
 
     assert ProxyFile(path)._proxy_file == str(default_file)
+    assert lines(capsys) == []
 
 
-@pytest.mark.parametrize('path', [None, ''], ids=['None', 'empty'])
-def test_no_path_and_no_default_file_gives_none_and_message(path, capsys):
-    assert ProxyFile(path)._proxy_file is None
-    assert NOT_FOUND in capsys.readouterr().out
+@pytest.mark.parametrize('path', [None, '', b'', True, 1], ids=['None', 'empty', 'empty-bytes', 'True', 'int'])
+def test_no_path_and_no_default_file_gives_none_without_a_line(path, capsys, checker_post, json_reads):
+    """
+    A machine without a proxy is the usual one: nothing is printed, read or requested.
+    """
+    proxy_file = ProxyFile(path)
+
+    assert proxy_file._proxy_file is None
+    assert proxy_file.get_proxy() is None
+    assert proxy_file.get_configs() == {}
+    assert (lines(capsys), json_reads, checker_post.calls) == ([], [], [])
 
 
-def test_directory_path_falls_back_to_default_file(tmp_path, default_file):
+def test_directory_path_falls_back_to_default_file_with_a_warning(tmp_path, default_file, capsys):
     write_json(default_file, CONFIG)
 
     assert ProxyFile(str(tmp_path))._proxy_file == str(default_file)
+    assert lines(capsys) == [not_found(str(tmp_path), str(default_file))]
 
 
 @pytest.mark.parametrize('path', [True, 1], ids=['True', 'int'])
-def test_non_str_path_means_default_file(default_file, path):
+def test_non_path_value_means_default_file(default_file, capsys, path):
     write_json(default_file, CONFIG)
 
     assert ProxyFile(path)._proxy_file == str(default_file)
+    assert lines(capsys) == []
 
 
-def test_non_str_path_without_default_file_gives_none_and_message(capsys):
-    assert ProxyFile(True)._proxy_file is None
-    assert NOT_FOUND in capsys.readouterr().out
-
-
-def test_pathlib_path_is_not_taken_as_explicit_path(tmp_path, default_file):
+def test_file_is_looked_for_every_time(tmp_path, default_file, capsys):
     """
-    Pins a known defect: a pathlib.Path is ignored, only a str is taken as the path of the proxy file.
+    Nothing is remembered about a path: a file that disappears or appears is seen by the next ProxyFile.
     """
-    write_json(default_file, CONFIG)
-    path = pathlib.Path(write_json(tmp_path / 'my_proxy.json', CONFIG))
-
-    assert ProxyFile(path)._proxy_file == str(default_file)
-
-
-# ProxyFile: cache of paths
-
-def test_resolved_path_is_cached_per_path(tmp_path, monkeypatch):
     path = write_json(tmp_path / 'my_proxy.json', CONFIG)
-    checked = []
-    real_isfile = proxy_file_module.isfile
-    monkeypatch.setattr(proxy_file_module, 'isfile', lambda p: checked.append(p) or real_isfile(p))
-
-    ProxyFile(path)
-    pathlib.Path(path).unlink()
 
     assert ProxyFile(path)._proxy_file == path
-    assert checked == [path]
-    assert ProxyFile._checked_paths == {path: path}
-
-
-def test_not_found_result_is_cached_and_message_printed_once(default_file, capsys):
     assert ProxyFile()._proxy_file is None
+    pathlib.Path(path).unlink()
     write_json(default_file, CONFIG)
 
-    assert ProxyFile()._proxy_file is None
-    assert capsys.readouterr().out.count(NOT_FOUND) == 1
-    assert ProxyFile._checked_paths == {'None': None}
+    assert ProxyFile(path)._proxy_file == str(default_file)
+    assert ProxyFile()._proxy_file == str(default_file)
+    assert lines(capsys) == [not_found(path, str(default_file))]
 
 
-def test_none_and_empty_path_share_one_cache_entry(default_file):
-    write_json(default_file, CONFIG)
+# ProxyFile: get_proxy and get_configs
 
-    ProxyFile(None)
-    ProxyFile('')
+def test_get_proxy_returns_the_proxy_of_the_file_without_a_request(tmp_path, checker_post, capsys):
+    path = write_json(tmp_path / 'proxy.json', CONFIG)
 
-    assert ProxyFile._checked_paths == {'None': str(default_file)}
+    proxy = ProxyFile(path).get_proxy()
 
+    assert isinstance(proxy, Proxy)
+    assert (proxy.login, proxy.password, proxy.ip, proxy.port) == ('user', 'secret', '10.0.0.1', '3128')
+    assert proxy.urls == PROXIES
+    assert checker_post.calls == []
+    assert lines(capsys) == []
 
-def test_paths_are_cached_separately(tmp_path, default_file):
-    write_json(default_file, CONFIG)
-    first = write_json(tmp_path / 'first.json', CONFIG)
-    missing = str(tmp_path / 'missing.json')
-
-    assert ProxyFile(first)._proxy_file == first
-    assert ProxyFile(missing)._proxy_file == str(default_file)
-    assert ProxyFile._checked_paths == {first: first, missing: str(default_file)}
-
-
-# ProxyFile: get_configs
 
 def test_get_configs_returns_proxies_of_valid_file(tmp_path, checker_post, capsys):
     path = write_json(tmp_path / 'proxy.json', CONFIG)
 
     assert ProxyFile(path).get_configs() == PROXIES
     assert checker_post.calls == [PROXIES]
-    assert capsys.readouterr().out == ''
+    assert lines(capsys) == []
 
 
 def test_get_configs_reads_default_file_without_path(default_file, checker_post):
@@ -325,11 +716,25 @@ def test_get_configs_of_missing_explicit_path_reads_default_file(tmp_path, defau
 
 
 def test_get_configs_reads_utf8_file_with_bom(tmp_path, checker_post):
-    path = write_json(tmp_path / 'proxy.json', config_with(login=u'пользователь', password=u'пароль'), bom=True)
+    config = config_with(login=u'пользователь', password=u'пароль')
+    path = write_json(tmp_path / 'proxy.json', config, bom=True)
 
     configs = ProxyFile(path).get_configs()
 
-    assert configs['https'] == u'http://пользователь:пароль@10.0.0.1:3128'
+    assert configs['https'] == (
+        'http://%D0%BF%D0%BE%D0%BB%D1%8C%D0%B7%D0%BE%D0%B2%D0%B0%D1%82%D0%B5%D0%BB%D1%8C'
+        ':%D0%BF%D0%B0%D1%80%D0%BE%D0%BB%D1%8C@10.0.0.1:3128'
+    )
+    assert get_auth_from_url(configs['https']) == (u'пользователь', u'пароль')
+
+
+def test_get_configs_percent_encodes_the_password_of_the_file(tmp_path, checker_post):
+    path = write_json(tmp_path / 'proxy.json', config_with(password='12#34/5?6[7'))
+
+    url = ProxyFile(path).get_configs()['https']
+
+    assert url == 'http://user:12%2334%2F5%3F6%5B7@10.0.0.1:3128'
+    assert_requests_takes_the_url_apart(url, 'user', '12#34/5?6[7')
 
 
 def test_get_configs_accepts_integer_port_and_ignores_extra_keys(tmp_path, checker_post):
@@ -338,33 +743,189 @@ def test_get_configs_accepts_integer_port_and_ignores_extra_keys(tmp_path, check
     assert ProxyFile(path).get_configs() == PROXIES
 
 
-@pytest.mark.parametrize('key', KEYS)
-def test_get_configs_with_missing_key_is_empty_and_names_the_key(tmp_path, capsys, key):
-    config = dict(CONFIG)
-    del config[key]
+def test_get_configs_strips_ip_and_port_of_the_file(tmp_path, checker_post):
+    path = write_json(tmp_path / 'proxy.json', config_with(ip=' 10.0.0.1 ', port='3128\n'))
+
+    assert ProxyFile(path).get_configs() == PROXIES
+
+
+# ProxyFile: what the values of the file mean
+
+EMPTY = ['', None, '   ', '\t\n']
+EMPTY_IDS = ['empty', 'null', 'spaces', 'whitespace']
+
+
+@pytest.mark.parametrize('config', [
+    {'login': '', 'password': '', 'ip': '', 'port': ''},
+    {'login': None, 'password': None, 'ip': None, 'port': None},
+    {'login': ' ', 'password': '\t', 'ip': '\n', 'port': '  '},
+    {'login': '', 'password': None},
+    {},
+    {'comment': 'no proxy on this machine'},
+], ids=['empty-strings', 'nulls', 'whitespace', 'two-keys', 'empty-object', 'other-keys'])
+def test_file_with_all_values_empty_means_no_proxy_without_a_line(default_file, checker_post, capsys, config):
+    """
+    Reported by the maintainer: a proxy.json with empty values ended every run with a red
+    '|ERROR| Empty parameter login in proxy.json file' line.
+    """
+    write_json(default_file, config)
+
+    assert ProxyFile().get_proxy() is None
+    assert ProxyFile().get_configs() == {}
+    assert checker_post.calls == []
+    assert lines(capsys) == []
+
+
+@pytest.mark.parametrize('login', EMPTY, ids=EMPTY_IDS)
+@pytest.mark.parametrize('password', EMPTY, ids=EMPTY_IDS)
+def test_file_with_address_only_is_a_proxy_without_credentials(tmp_path, checker_post, capsys, login, password):
+    path = write_json(tmp_path / 'proxy.json', config_with(login=login, password=password))
+
+    assert ProxyFile(path).get_configs() == {'http': NO_AUTH_URL, 'https': NO_AUTH_URL}
+    assert checker_post.calls == [{'http': NO_AUTH_URL, 'https': NO_AUTH_URL}]
+    assert lines(capsys) == []
+
+
+def test_file_without_login_and_password_keys_is_a_proxy_without_credentials(tmp_path, checker_post, capsys):
+    path = write_json(tmp_path / 'proxy.json', {'ip': '10.0.0.1', 'port': 3128})
+
+    assert ProxyFile(path).get_configs() == {'http': NO_AUTH_URL, 'https': NO_AUTH_URL}
+    assert lines(capsys) == []
+
+
+@pytest.mark.parametrize('password', EMPTY, ids=EMPTY_IDS)
+def test_file_with_login_and_empty_password_is_a_login_with_empty_password(tmp_path, checker_post, capsys, password):
+    path = write_json(tmp_path / 'proxy.json', config_with(password=password))
+    url = 'http://user:@10.0.0.1:3128'
+
+    assert ProxyFile(path).get_configs() == {'http': url, 'https': url}
+    assert lines(capsys) == []
+
+
+def test_file_without_password_key_is_a_login_with_empty_password(tmp_path, checker_post, capsys):
+    path = write_json(tmp_path / 'proxy.json', config_without('password'))
+
+    assert ProxyFile(path).get_configs()['https'] == 'http://user:@10.0.0.1:3128'
+    assert lines(capsys) == []
+
+
+UNUSABLE = [
+    pytest.param(config_without('ip'), 'ip', id='no-ip'),
+    pytest.param(config_without('port'), 'port', id='no-port'),
+    pytest.param(config_without('ip', 'port'), 'ip, port', id='credentials-only'),
+    pytest.param(config_with(ip=''), 'ip', id='empty-ip'),
+    pytest.param(config_with(ip=None), 'ip', id='null-ip'),
+    pytest.param(config_with(port='  '), 'port', id='blank-port'),
+    pytest.param(config_with(port=None), 'port', id='null-port'),
+    pytest.param({'ip': '10.0.0.1'}, 'port', id='ip-only'),
+    pytest.param({'port': 3128}, 'ip', id='port-only'),
+    pytest.param({'login': 'user'}, 'ip, port', id='login-only'),
+    pytest.param(config_without('login'), 'login', id='password-without-login'),
+    pytest.param(config_with(login=' '), 'login', id='password-with-blank-login'),
+    pytest.param({'password': 'secret'}, 'login, ip, port', id='password-only'),
+    pytest.param({'password': 'secret', 'port': '3128'}, 'login, ip', id='password-and-port'),
+]
+
+
+@pytest.mark.parametrize('config, names', UNUSABLE)
+def test_file_that_cannot_give_a_proxy_is_not_used_and_names_the_empty_parameters(
+        tmp_path, checker_post, capsys, config, names
+):
     path = write_json(tmp_path / 'proxy.json', config)
 
+    assert ProxyFile(path).get_proxy() is None
     assert ProxyFile(path).get_configs() == {}
-    assert '|ERROR| Empty parameter {} in proxy.json file'.format(key) in capsys.readouterr().out
+    assert checker_post.calls == []
+    assert lines(capsys) == [not_used(path, 'empty parameters: {}'.format(names))]
 
 
-@pytest.mark.parametrize('key', KEYS)
-@pytest.mark.parametrize('value', ['', None], ids=['empty', 'null'])
-def test_get_configs_with_empty_value_is_empty_and_names_the_key(tmp_path, capsys, key, value):
-    path = write_json(tmp_path / 'proxy.json', config_with(**{key: value}))
+def test_no_error_line_is_printed_for_a_proxy_file(tmp_path, default_file, checker_post, capsys):
+    checker_post.failing.add(PROXY_URL)
+    files = [
+        write_json(default_file, {'login': '', 'password': '', 'ip': '', 'port': ''}),
+        write_json(tmp_path / 'no_ip.json', config_without('ip')),
+        write_text(tmp_path / 'broken.json', '{'),
+        write_json(tmp_path / 'unreachable.json', CONFIG),
+        str(tmp_path / 'missing.json'),
+    ]
 
-    assert ProxyFile(path).get_configs() == {}
-    assert '|ERROR| Empty parameter {} in proxy.json file'.format(key) in capsys.readouterr().out
-
-
-def test_get_configs_names_only_the_first_bad_key(tmp_path, capsys):
-    path = write_json(tmp_path / 'proxy.json', {'ip': '10.0.0.1'})
-
-    ProxyFile(path).get_configs()
+    for path in files:
+        assert ProxyFile(path).get_configs() == {}
 
     out = capsys.readouterr().out
-    assert out.count('|ERROR|') == 1
-    assert 'Empty parameter login' in out
+    assert out.count('|WARNING|') == 4
+    assert '|ERROR|' not in out and 'Empty parameter' not in out
+
+
+def test_unusable_file_is_reported_once_per_file_and_set_of_parameters(tmp_path, capsys):
+    first = write_json(tmp_path / 'first.json', config_without('ip'))
+    second = write_json(tmp_path / 'second.json', config_without('ip'))
+
+    for path in (first, first, second, first):
+        assert ProxyFile(path).get_configs() == {}
+
+    write_json(first, config_without('ip', 'port'))
+    assert ProxyFile(first).get_configs() == {}
+    assert ProxyFile(first).get_configs() == {}
+    write_json(first, config_without('ip'))
+    assert ProxyFile(first).get_configs() == {}
+
+    assert lines(capsys) == [
+        not_used(first, 'empty parameters: ip'),
+        not_used(second, 'empty parameters: ip'),
+        not_used(first, 'empty parameters: ip, port'),
+    ]
+
+
+def test_get_missing_tells_usable_from_unconfigured():
+    assert ProxyFile._get_missing(dict(CONFIG)) == []
+    assert ProxyFile._get_missing({'ip': '10.0.0.1', 'port': 3128}) == []
+    assert ProxyFile._get_missing({}) is None
+    assert ProxyFile._get_missing({'password': 'secret'}) == ['login', 'ip', 'port']
+
+
+# ProxyFile: nothing is cached
+
+def test_get_configs_without_file_is_empty_and_reads_nothing(json_reads, checker_post):
+    assert ProxyFile().get_configs() == {}
+    assert json_reads == []
+    assert checker_post.calls == []
+
+
+def test_file_is_read_again_on_every_call(tmp_path, checker_post, json_reads):
+    """
+    A corrected proxy.json is used at once, by the same object and by a new one.
+    """
+    path = write_json(tmp_path / 'proxy.json', CONFIG)
+    proxy_file = ProxyFile(path)
+    other = {'http': 'http://user:secret@10.9.9.9:3128', 'https': 'http://user:secret@10.9.9.9:3128'}
+
+    assert proxy_file.get_configs() == PROXIES
+    write_json(path, config_with(ip='10.9.9.9'))
+
+    assert proxy_file.get_configs() == other
+    assert ProxyFile(path).get_configs() == other
+    assert json_reads == [path, path, path]
+    assert checker_post.calls == [PROXIES, other]
+
+
+def test_file_that_was_not_usable_is_used_once_it_is_corrected(tmp_path, checker_post, capsys):
+    path = write_json(tmp_path / 'proxy.json', config_with(ip=''))
+
+    assert ProxyFile(path).get_configs() == {}
+    write_json(path, CONFIG)
+
+    assert ProxyFile(path).get_configs() == PROXIES
+    assert lines(capsys) == [not_used(path, 'empty parameters: ip')]
+
+
+def test_reachable_proxy_of_a_file_is_checked_once(tmp_path, checker_post, json_reads, capsys):
+    path = write_json(tmp_path / 'proxy.json', CONFIG)
+
+    assert [ProxyFile(path).get_configs() for _ in range(3)] == [PROXIES] * 3
+    assert json_reads == [path] * 3
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == []
 
 
 def test_get_configs_is_empty_when_proxy_is_unreachable(tmp_path, checker_post, capsys):
@@ -372,53 +933,30 @@ def test_get_configs_is_empty_when_proxy_is_unreachable(tmp_path, checker_post, 
     path = write_json(tmp_path / 'proxy.json', CONFIG)
 
     assert ProxyFile(path).get_configs() == {}
-    assert UNREACHABLE in capsys.readouterr().out
+    assert lines(capsys) == [unreachable()]
 
 
-def test_get_configs_without_file_is_empty_and_reads_nothing(json_reads):
-    assert ProxyFile().get_configs() == {}
-    assert json_reads == []
-    assert ProxyFile._checked_files == {'None': {}}
-
-
-def test_get_configs_does_not_reread_file(tmp_path, checker_post, json_reads):
-    path = write_json(tmp_path / 'proxy.json', CONFIG)
-    proxy_file = ProxyFile(path)
-
-    first = proxy_file.get_configs()
-    write_json(path, config_with(ip='10.9.9.9'))
-
-    assert proxy_file.get_configs() == first == PROXIES
-    assert ProxyFile(path).get_configs() == PROXIES
-    assert json_reads == [path]
-    assert checker_post.calls == [PROXIES]
-    assert ProxyFile._checked_files == {path: PROXIES}
-
-
-def test_get_configs_caches_invalid_config_and_prints_error_once(tmp_path, capsys, json_reads):
-    path = write_json(tmp_path / 'proxy.json', config_with(password=''))
-
-    assert ProxyFile(path).get_configs() == {}
-    assert ProxyFile(path).get_configs() == {}
-    assert json_reads == [path]
-    assert capsys.readouterr().out.count('Empty parameter password') == 1
-
-
-def test_get_configs_caches_unreachable_proxy(tmp_path, checker_post):
+def test_unreachable_proxy_of_a_file_is_used_once_it_answers(tmp_path, checker_post, clock, capsys):
     """
-    Pins a known defect: one failed check switches the proxy off until the process ends.
+    One failed check does not switch the proxy off until the process ends.
     """
     checker_post.failing.add(PROXY_URL)
     path = write_json(tmp_path / 'proxy.json', CONFIG)
 
     assert ProxyFile(path).get_configs() == {}
     checker_post.failing.clear()
+    clock.now += Config.PROXY_RECHECK_TIME - 1
 
-    assert ProxyFile(path).get_configs() == {}
+    assert ProxyFile(path).get_configs() == {}  # Too early for another check: no request and no line
     assert checker_post.calls == [PROXIES]
+    clock.now += 1
+
+    assert ProxyFile(path).get_configs() == PROXIES
+    assert checker_post.calls == [PROXIES, PROXIES]
+    assert lines(capsys) == [unreachable()]
 
 
-def test_get_configs_caches_each_file_separately(tmp_path, checker_post, json_reads):
+def test_each_file_has_its_own_proxy(tmp_path, checker_post, json_reads):
     first = write_json(tmp_path / 'first.json', CONFIG)
     second = write_json(tmp_path / 'second.json', config_with(ip='10.9.9.9'))
 
@@ -427,39 +965,325 @@ def test_get_configs_caches_each_file_separately(tmp_path, checker_post, json_re
     assert json_reads == [first, second]
 
 
-def test_get_configs_shares_cache_of_default_file_between_paths(tmp_path, default_file, json_reads, checker_post):
+# ProxyFile: a file that cannot be read or parsed
+
+@pytest.mark.parametrize('text', ['[]', 'null', '"10.0.0.1:3128"', '3128', 'true', '[{"ip": "10.0.0.1"}]'],
+                         ids=['array', 'null', 'string', 'number', 'true', 'array-of-objects'])
+def test_get_configs_with_non_object_json_is_empty_and_reports_error(tmp_path, checker_post, capsys, text):
+    path = write_text(tmp_path / 'proxy.json', text)
+
+    assert ProxyFile(path).get_proxy() is None
+    assert ProxyFile(path).get_configs() == {}
+    assert checker_post.calls == []
+    assert lines(capsys) == [not_used(path, 'its content is not a JSON object')]
+
+
+@pytest.mark.parametrize('text, reason', [
+    ('', 'JSONDecodeError at line 1 column 1'),
+    ('{"login": "user",', 'JSONDecodeError at line 1 column 18'),
+    ('{\n  "login": "user"\n  "password": "secret"\n}', 'JSONDecodeError at line 3 column 3'),
+    ("{'ip': '10.0.0.1'}", 'JSONDecodeError at line 1 column 2'),
+    (json.dumps(CONFIG).encode('utf-16'), 'UnicodeDecodeError'),
+    (b'{"login": "\xff\xfe"}', 'UnicodeDecodeError'),
+], ids=['empty-file', 'cut', 'no-comma', 'single-quotes', 'utf-16', 'not-utf-8'])
+def test_get_configs_with_broken_json_is_empty_and_reports_error(tmp_path, checker_post, capsys, text, reason):
+    path = write_text(tmp_path / 'proxy.json', text)
+
+    assert ProxyFile(path).get_proxy() is None
+    assert ProxyFile(path).get_configs() == {}
+    assert checker_post.calls == []
+    assert lines(capsys) == [not_used(path, reason)]
+
+
+def test_get_configs_with_too_deep_json_is_empty_and_reports_error(tmp_path, capsys):
+    path = write_text(tmp_path / 'proxy.json', '[' * 200000)
+
+    assert ProxyFile(path).get_configs() == {}
+    assert lines(capsys) == [not_used(path, 'RecursionError')]
+
+
+@pytest.mark.parametrize('error', [
+    PermissionError(13, 'Permission denied'), FileNotFoundError(2, 'No such file'), OSError(5, 'Input/output error'),
+], ids=lambda error: type(error).__name__)
+def test_get_configs_of_file_that_cannot_be_read_is_empty_and_reports_error(tmp_path, monkeypatch, capsys, error):
+    path = write_json(tmp_path / 'proxy.json', CONFIG)
+
+    def _read_json(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(File, 'read_json', staticmethod(_read_json))
+
+    assert ProxyFile(path).get_configs() == {}
+    assert lines(capsys) == [not_used(path, type(error).__name__)]
+
+
+def test_error_line_of_a_broken_file_does_not_show_its_content(tmp_path, capsys):
+    path = write_text(tmp_path / 'proxy.json', '{"login": "user", "password": "Pr0xy-S3cret" "ip": "10.0.0.1"}')
+
+    assert ProxyFile(path).get_configs() == {}
+    out = capsys.readouterr().out
+    assert 'JSONDecodeError' in out
+    assert 'Pr0xy-S3cret' not in out and 'user' not in out.replace(str(tmp_path), '')
+
+
+def test_broken_file_is_reported_once_per_file_and_error(tmp_path, capsys):
+    path = write_text(tmp_path / 'proxy.json', '{')
+
+    for _ in range(3):
+        assert ProxyFile(path).get_configs() == {}
+
+    write_text(path, '[]')
+    assert ProxyFile(path).get_configs() == {}
+    assert ProxyFile(path).get_configs() == {}
+
+    assert lines(capsys) == [
+        not_used(path, 'JSONDecodeError at line 1 column 2'),
+        not_used(path, 'its content is not a JSON object'),
+    ]
+
+
+def test_other_errors_of_reading_are_not_swallowed(tmp_path, monkeypatch):
+    path = write_json(tmp_path / 'proxy.json', CONFIG)
+
+    def _read_json(*args, **kwargs):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(File, 'read_json', staticmethod(_read_json))
+
+    with pytest.raises(KeyboardInterrupt):
+        ProxyFile(path).get_configs()
+
+
+# Telegram(): the proxy file at construction
+
+@pytest.mark.parametrize('text', [
+    '', '{', '[]', 'null', '{"ip": "10.0.0.1"}', '{"password": "secret"}', b'\xff\xfe{\x00}\x00',
+], ids=['empty-file', 'broken', 'array', 'null', 'no-port', 'password-only', 'utf-16'])
+def test_telegram_with_unusable_default_proxy_file_does_not_raise(
+        real_wiring, default_file, checker_post, capsys, text
+):
+    write_text(default_file, text)
+
+    tg = Telegram(TOKEN, CHAT_ID)
+
+    assert tg.requests.proxies == {}
+    assert checker_post.calls == []
+    out = lines(capsys)
+    assert len(out) == 1 and out[0].startswith(not_used(str(default_file), ''))
+
+
+def test_telegram_with_empty_values_in_default_proxy_file_prints_nothing(
+        real_wiring, default_file, checker_post, capsys
+):
+    """
+    The machine of the maintainer: ~/.telegram/proxy.json exists and all its values are empty strings.
+    """
+    write_json(default_file, {'login': '', 'password': '', 'ip': '', 'port': ''})
+
+    tg = Telegram(TOKEN, CHAT_ID)
+
+    assert tg.requests.proxies == {}
+    assert checker_post.calls == []
+    assert lines(capsys) == []
+
+
+def test_telegram_without_any_proxy_prints_nothing(real_wiring, checker_post, capsys):
+    tg = Telegram(TOKEN, CHAT_ID)
+
+    assert tg.requests.proxies == {}
+    assert checker_post.calls == []
+    assert lines(capsys) == []
+
+
+def test_telegram_takes_a_path_object_as_proxy_file(real_wiring, tmp_path, default_file, checker_post, capsys):
+    write_json(default_file, config_with(ip='10.9.9.9'))
+    path = pathlib.Path(write_json(tmp_path / 'ci' / 'proxy.json', CONFIG))
+
+    tg = Telegram(TOKEN, CHAT_ID, proxy_file=path)
+
+    assert tg.requests.proxies == PROXIES
+    assert lines(capsys) == []
+
+
+def test_telegram_names_a_missing_proxy_file(real_wiring, tmp_path, default_file, checker_post, capsys):
     write_json(default_file, CONFIG)
+    missing = tmp_path / 'ci' / 'proxy.json'
 
-    assert ProxyFile().get_configs() == PROXIES
-    assert ProxyFile(str(tmp_path / 'missing.json')).get_configs() == PROXIES
-    assert json_reads == [str(default_file)]
+    tg = Telegram(TOKEN, CHAT_ID, proxy_file=missing)
 
-
-@pytest.mark.xfail(strict=True, raises=AttributeError,
-                   reason='_check_config calls .get on the parsed JSON: a proxy.json that is not an object crashes')
-@pytest.mark.parametrize('text', ['[]', 'null', '"10.0.0.1:3128"'], ids=['array', 'null', 'string'])
-def test_get_configs_with_non_object_json_is_empty_and_reports_error(tmp_path, capsys, text):
-    path = write_text(tmp_path / 'proxy.json', text)
-
-    assert ProxyFile(path).get_configs() == {}
-    assert capsys.readouterr().out.strip() != ''
+    assert tg.requests.proxies == PROXIES
+    assert lines(capsys) == [not_found(str(missing), str(default_file))]
 
 
-@pytest.mark.xfail(strict=True, raises=ValueError,
-                   reason='get_configs does not handle json.JSONDecodeError: an empty or broken proxy.json crashes')
-@pytest.mark.parametrize('text', ['', '{"login": "user",'], ids=['empty-file', 'broken'])
-def test_get_configs_with_broken_json_is_empty_and_reports_error(tmp_path, capsys, text):
-    path = write_text(tmp_path / 'proxy.json', text)
+def test_telegram_with_proxy_without_credentials(real_wiring, checker_post, capsys):
+    tg = Telegram(TOKEN, CHAT_ID, proxy=Proxy(None, None, '10.0.0.1', 3128))
 
-    assert ProxyFile(path).get_configs() == {}
-    assert capsys.readouterr().out.strip() != ''
+    assert tg.requests.proxies == {'http': NO_AUTH_URL, 'https': NO_AUTH_URL}
+    assert lines(capsys) == []
 
 
-def test_check_config_accepts_complete_config():
-    assert ProxyFile._check_config(dict(CONFIG)) is True
+# ProxyChecker: the request
+
+def test_check_posts_to_the_api_host_without_redirects_and_closes_the_answer(checker_post):
+    assert ProxyChecker.check(PROXIES) is True
+    assert checker_post.requests == [(
+        Config.API_HOST + '/',
+        {'proxies': PROXIES, 'timeout': Config.PROXY_CHECK_TIMEOUT, 'allow_redirects': False, 'stream': True}
+    )]
+    assert [response.closed for response in checker_post.responses] == [True]
 
 
-# ProxyChecker: cache
+def test_check_reads_host_and_timeout_from_config_at_call_time(checker_post, monkeypatch):
+    monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:8081/')
+    monkeypatch.setattr(Config, 'PROXY_CHECK_TIMEOUT', (3, 4))
+
+    assert ProxyChecker.check(PROXIES) is True
+    url, kwargs = checker_post.requests[0]
+    assert (url, kwargs['timeout']) == ('http://127.0.0.1:8081/', (3, 4))
+
+
+@pytest.mark.parametrize('error', [OSError(9, 'Bad file descriptor'), RuntimeError('pool is closed')],
+                         ids=lambda error: type(error).__name__)
+def test_check_passes_when_the_answer_cannot_be_closed(monkeypatch, capsys, error):
+    class Response(object):
+        def close(self):
+            raise error
+
+    monkeypatch.setattr(proxy_checker_module, 'post', lambda *args, **kwargs: Response())
+
+    assert ProxyChecker.check(PROXIES) is True
+    assert lines(capsys) == []
+
+
+def test_check_through_requests_does_not_follow_a_redirect(real_post, local_server, monkeypatch, capsys):
+    """
+    A local server stands in for the proxy and the API host. The root of the API host redirects:
+    the check must not ask for the page it points to.
+    """
+    server = local_server(
+        b'HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 5\r\n\r\nmoved',
+        b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok',
+    )
+    monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:{}'.format(server.port))
+    monkeypatch.setattr(Config, 'PROXY_CHECK_TIMEOUT', (10, 2))
+    proxy_url = 'http://127.0.0.1:{}'.format(server.port)
+
+    assert ProxyChecker.check({'http': proxy_url, 'https': proxy_url}) is True
+    server.close()
+
+    assert server.requests == ['POST http://127.0.0.1:{}/ HTTP/1.1'.format(server.port)]
+    assert real_post == [('127.0.0.1', server.port)]
+    assert lines(capsys) == []
+
+
+def test_check_through_requests_does_not_wait_for_the_body_of_the_answer(
+        real_post, local_server, monkeypatch, capsys
+):
+    """
+    The server promises a body and never sends it: the answer itself is enough, and its connection is closed.
+    """
+    server = local_server(b'HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n')
+    monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:{}'.format(server.port))
+    monkeypatch.setattr(Config, 'PROXY_CHECK_TIMEOUT', (10, 2))
+    proxy_url = 'http://127.0.0.1:{}'.format(server.port)
+
+    assert ProxyChecker.check({'http': proxy_url, 'https': proxy_url}) is True
+    server.close()
+
+    assert len(server.requests) == 1
+    assert not server.thread.is_alive()
+    assert lines(capsys) == []
+
+
+# ProxyChecker: the errors
+
+CHECK_FAILURES = [
+    rexc.RequestException('generic'),
+    rexc.ConnectionError('refused'),
+    rexc.ConnectTimeout('connect timeout'),
+    rexc.ReadTimeout('read timeout'),
+    rexc.ProxyError('proxy'),
+    rexc.SSLError('ssl'),
+    rexc.ChunkedEncodingError('chunked'),
+    rexc.InvalidURL('bad url'),
+    rexc.InvalidProxyURL('bad proxy url'),
+    urllib3.exceptions.HTTPError('urllib3'),
+    urllib3.exceptions.LocationParseError('http://user:secret@:'),
+    urllib3.exceptions.ProtocolError('Connection aborted.'),
+    http.client.HTTPException('http.client'),
+    http.client.RemoteDisconnected('Remote end closed connection without response'),
+    OSError('Could not find a suitable TLS CA certificate bundle, invalid path: ca.pem'),
+    ConnectionResetError(10054, 'reset'),
+    TimeoutError('timed out'),
+    ValueError('Invalid IPv6 URL'),
+    UnicodeEncodeError('latin-1', u'пароль', 0, 6, 'ordinal not in range(256)'),
+    OverflowError('timeout doesn\'t fit into C timeval'),
+]
+
+
+@pytest.mark.parametrize('error', CHECK_FAILURES, ids=lambda error: type(error).__name__)
+def test_check_returns_false_and_names_the_kind_of_error(monkeypatch, capsys, error):
+    calls = []
+
+    def _post(*args, **kwargs):
+        calls.append(kwargs)
+        raise error
+
+    monkeypatch.setattr(proxy_checker_module, 'post', _post)
+
+    assert ProxyChecker.check(PROXIES) is False
+    assert len(calls) == 1
+    assert lines(capsys) == [unreachable(type(error).__name__)]
+
+
+def test_check_catches_the_same_errors_as_the_transport():
+    assert proxy_checker_module.CHECK_ERRORS == request_module.NETWORK_ERRORS
+
+
+@pytest.mark.parametrize('error', [KeyboardInterrupt(), SystemExit(1), RuntimeError('a bug'), TypeError('a bug')],
+                         ids=lambda error: type(error).__name__)
+def test_check_does_not_swallow_other_errors(monkeypatch, capsys, error):
+    def _post(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(proxy_checker_module, 'post', _post)
+
+    with pytest.raises(type(error)):
+        ProxyChecker.check(PROXIES)
+
+    assert ProxyChecker._failed_checks == {} and ProxyChecker._checked_proxies == {}
+    assert lines(capsys) == []
+
+
+def test_error_line_has_no_error_text_and_no_password(checker_post, capsys):
+    url = 'http://user:Pr0xy-S3cret@10.0.0.1:3128'
+    checker_post.failing.add(url)
+
+    assert ProxyChecker.check({'http': url, 'https': url}) is False
+    out = capsys.readouterr().out
+    assert out == unreachable() + '\n'
+    assert 'Pr0xy-S3cret' not in out and '10.0.0.1' not in out
+
+
+def test_check_with_missing_ca_bundle_returns_false_without_connecting(
+        real_post, closed_port, monkeypatch, tmp_path, capsys
+):
+    """
+    requests raises a plain OSError for a CA bundle that does not exist, before any connection:
+    it must not leave Telegram().
+    """
+    monkeypatch.setattr(Config, 'API_HOST', 'https://127.0.0.1:{}'.format(closed_port))
+    monkeypatch.setenv('REQUESTS_CA_BUNDLE', str(tmp_path / 'missing' / 'ca.pem'))
+    monkeypatch.setattr(TelegramRequests, '_get_proxies', REAL_GET_PROXIES)
+
+    tg = Telegram(TOKEN, CHAT_ID, proxy=Proxy('user', 'secret', '127.0.0.1', closed_port))
+
+    assert tg.requests.proxies == {}
+    assert real_post == []
+    assert lines(capsys) == [unreachable('OSError')]
+
+
+# ProxyChecker: how long a result is remembered
 
 def test_check_posts_once_per_distinct_proxy_dict(checker_post):
     other = 'http://user:secret@10.0.0.2:3128'
@@ -478,7 +1302,95 @@ def test_check_cache_does_not_depend_on_key_order(checker_post):
     assert len(checker_post.calls) == 1
 
 
-def test_check_caches_true_and_false_per_proxy(checker_post):
+def test_passed_check_is_remembered_for_the_life_of_the_process(checker_post, clock, capsys):
+    assert ProxyChecker.check(PROXIES) is True
+    checker_post.failing.add(PROXY_URL)
+    clock.now += 100 * 24 * 3600
+
+    assert ProxyChecker.check(dict(PROXIES)) is True
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == []
+
+
+def test_failed_check_is_remembered_for_the_recheck_time_only(checker_post, clock, capsys):
+    checker_post.failing.add(PROXY_URL)
+
+    assert ProxyChecker.check(PROXIES) is False
+    for passed in (0, 1, Config.PROXY_RECHECK_TIME - 0.001):
+        clock.now = 1000.0 + passed
+        assert ProxyChecker.check(dict(PROXIES)) is False
+
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == [unreachable()]  # An answer that is remembered prints nothing
+    clock.now = 1000.0 + Config.PROXY_RECHECK_TIME
+
+    assert ProxyChecker.check(PROXIES) is False
+    assert checker_post.calls == [PROXIES, PROXIES]
+    assert lines(capsys) == [unreachable()]
+
+
+def test_proxy_that_answers_at_the_recheck_is_used_from_then_on(checker_post, clock, capsys):
+    checker_post.failing.add(PROXY_URL)
+
+    assert ProxyChecker.check(PROXIES) is False
+    checker_post.failing.clear()
+    clock.now += Config.PROXY_RECHECK_TIME
+
+    assert ProxyChecker.check(PROXIES) is True
+    checker_post.failing.add(PROXY_URL)
+    clock.now += 10 * Config.PROXY_RECHECK_TIME
+
+    assert ProxyChecker.check(PROXIES) is True
+    assert checker_post.calls == [PROXIES, PROXIES]
+    assert ProxyChecker._failed_checks == {}
+    assert lines(capsys) == [unreachable()]
+
+
+def test_recheck_time_is_counted_from_the_end_of_the_failed_check(checker_post, clock):
+    checker_post.failing.add(PROXY_URL)
+    checker_post.duration = 20  # The check waits for its timeouts
+
+    assert ProxyChecker.check(PROXIES) is False
+    assert clock.now == 1020.0
+    clock.now = 1020.0 + Config.PROXY_RECHECK_TIME - 1
+
+    assert ProxyChecker.check(PROXIES) is False
+    assert len(checker_post.calls) == 1
+    clock.now += 1
+
+    assert ProxyChecker.check(PROXIES) is False
+    assert len(checker_post.calls) == 2
+
+
+def test_every_failed_recheck_prints_its_line_and_starts_the_time_again(checker_post, clock, capsys):
+    checker_post.failing.add(PROXY_URL)
+
+    for _ in range(3):
+        assert ProxyChecker.check(PROXIES) is False
+        assert ProxyChecker.check(PROXIES) is False
+        clock.now += Config.PROXY_RECHECK_TIME
+
+    assert len(checker_post.calls) == 3
+    assert lines(capsys) == [unreachable()] * 3
+
+
+def test_recheck_time_is_read_from_config_at_call_time(checker_post, clock, monkeypatch):
+    checker_post.failing.add(PROXY_URL)
+    assert Config.PROXY_RECHECK_TIME == 60
+
+    assert ProxyChecker.check(PROXIES) is False
+    monkeypatch.setattr(Config, 'PROXY_RECHECK_TIME', 5)
+    clock.now += 4
+
+    assert ProxyChecker.check(PROXIES) is False
+    assert len(checker_post.calls) == 1
+    clock.now += 1
+
+    assert ProxyChecker.check(PROXIES) is False
+    assert len(checker_post.calls) == 2
+
+
+def test_results_are_remembered_per_proxy(checker_post, clock):
     bad_url = 'http://user:wrong@10.0.0.1:3128'
     bad = {'http': bad_url, 'https': bad_url}
     checker_post.failing.add(bad_url)
@@ -488,11 +1400,28 @@ def test_check_caches_true_and_false_per_proxy(checker_post):
 
     assert (ProxyChecker.check(PROXIES), ProxyChecker.check(bad)) == (True, False)
     assert checker_post.calls == [PROXIES, bad]
-    assert ProxyChecker._checked_proxies == {frozenset(PROXIES.items()): True, frozenset(bad.items()): False}
+    assert ProxyChecker._checked_proxies == {frozenset(PROXIES.items()): True}
+    assert ProxyChecker._failed_checks == {frozenset(bad.items()): clock.now}
 
 
-@pytest.mark.parametrize('cached', [True, False])
-def test_check_returns_cached_result_without_post(cached):
-    ProxyChecker._checked_proxies[frozenset(PROXIES.items())] = cached
+def test_check_returns_remembered_results_without_post(clock):
+    other = {'https': 'http://10.0.0.2:3128'}
+    ProxyChecker._checked_proxies[frozenset(PROXIES.items())] = True
+    ProxyChecker._failed_checks[frozenset(other.items())] = clock.now
 
-    assert ProxyChecker.check(dict(PROXIES)) is cached
+    assert ProxyChecker.check(dict(PROXIES)) is True
+    assert ProxyChecker.check(dict(other)) is False
+
+
+def test_login_and_password_of_a_file_keep_the_whitespace_around_them(tmp_path, checker_post, capsys):
+    """
+    Only the test for emptiness strips a value: a login or a password may start or end with a space.
+    """
+    path = write_json(tmp_path / 'proxy.json', config_with(login=' user ', password=' secret '))
+    url = 'http://%20user%20:%20secret%20@10.0.0.1:3128'
+
+    proxy = ProxyFile(path).get_proxy()
+
+    assert (proxy.login, proxy.password) == (' user ', ' secret ')
+    assert proxy.urls == {'http': url, 'https': url}
+    assert lines(capsys) == []
