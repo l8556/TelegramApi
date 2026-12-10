@@ -86,10 +86,14 @@ class MediaGroup(Send):
             UTF-8, any other value that is not a str is converted to one.
         :param media_type: The type of media: 'photo', 'video', 'audio' or 'document'. Default is 'document'.
             Any other value is refused before a file is opened: one line says so and nothing is sent.
+            Without paths the media type is not looked at.
         :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML').
             Default is None: Config.DEFAULT_PARSE_MOD. An empty string or False means plain text.
             A value that cannot be written into the JSON of the request with the caption (bytes, a set)
-            is refused like a wrong media type: one line says so and nothing is sent.
+            is refused when it would be written: there is a caption that was not cut, and a file to send
+            with it. One line says so and nothing is sent; the paths have been looked at by then, and
+            the ones that cannot be sent have their lines. Without a caption, with one that was cut and
+            when the message that there are no files is sent, the value is not refused.
         :param max_request_attempts: Maximum number of attempts to send each chunk.
             Default is None: the max_request_attempts of the TelegramRequests instance.
         :return: True if every chunk was sent, no file was skipped and the full caption, when there was one
@@ -118,17 +122,18 @@ class MediaGroup(Send):
         # A caption that had to be cut is plain text: the cut can split an entity of its markup
         mode = None if cut else self._get_parse_mode(parse_mode)
 
-        if caption and not self._is_json(mode):
-            # The parse mode goes into the JSON of the media items with the caption
-            reason = f"Media group was not sent: the parse mode must be a str, not {self._shorten(repr(mode))}"
-            TelegramRequests._log(f"|WARNING| {reason}")
-            return self._finish([reason])
-
         with self._temp_dir() as temp_dir:
             files = self._get_files(paths, temp_dir, errors, media_type)
 
             if not files:
                 return self._send_no_files(caption, parse_mode, errors)
+
+            if caption and not self._is_json(mode):
+                # The parse mode goes into the JSON of the media items with the caption. It is looked at
+                # only here, where there are files for it: the message above takes any parse mode
+                reason = f"Media group was not sent: the parse mode must be a str, not {self._shorten(repr(mode))}"
+                TelegramRequests._log(f"|WARNING| {reason}")
+                return self._finish(errors + [reason])
 
             short_caption = self._cut(caption)
             in_group = cut and media_type == 'document'

@@ -16,6 +16,7 @@ from ..config import Config
 # telegram_request.py, which the Proxy package cannot import). RequestException covers ConnectTimeout, ReadTimeout,
 # ConnectionError, SSLError and ProxyError; the rest are errors that requests may let through, e.g. OSError for
 # a CA bundle that does not exist and ValueError for a proxy url that urllib cannot parse.
+# A RuntimeError of the request fails a check as well: check() catches it next to these.
 CHECK_ERRORS = (RequestException, Urllib3HTTPError, HTTPException, OSError, ValueError, OverflowError)
 
 
@@ -33,15 +34,12 @@ class ProxyChecker:
     def check(proxies: dict) -> bool:
         """
         Checks if the specified proxy server is reachable: any HTTP answer of the API host through it will do.
-        Redirects are not followed, and the check reads no body.
-
-        One body is read all the same: requests itself reads the body of a redirect (a 301, 302, 303, 307
-        or 308 answer with a Location header) before it returns the answer, whatever its size. Every read
-        of it is limited by the read timeout of Config.PROXY_CHECK_TIMEOUT, the whole body by nothing:
-        the check lasts as long as such a body keeps coming, and it fails if the body does not come.
+        Redirects are not followed, and no body is read: not by the check and not by requests, which would
+        read the body of a redirect itself (see _drop_location).
 
         A check that was made and failed prints one line with the kind of the error. An answer that is
-        already known is returned without a request and without a line.
+        already known is returned without a request and without a line. A RuntimeError of the request
+        fails the check too: it is no error of the network, but nothing of requests may leave the check.
 
         A proxy url with a login and no host fails the check without a request, like any url that
         requests refuses.
@@ -68,9 +66,10 @@ class ProxyChecker:
                 proxies=proxies,
                 timeout=Config.PROXY_CHECK_TIMEOUT,
                 allow_redirects=False,
-                stream=True
+                stream=True,
+                hooks={'response': ProxyChecker._drop_location}
             )
-        except CHECK_ERRORS as e:
+        except CHECK_ERRORS + (RuntimeError,) as e:
             ProxyChecker._failed_checks[proxy_key] = time.monotonic()
             # Only the kind of the error: its text can hold the proxy url with the password
             log(
@@ -107,10 +106,27 @@ class ProxyChecker:
             raise InvalidProxyURL('The proxy url has a login and no host.')
 
     @staticmethod
+    def _drop_location(response, *args, **kwargs) -> None:
+        """
+        A response hook of requests: takes the Location header away from the answer. Never raises.
+
+        requests reads the whole body of a redirect (a 301, 302, 303, 307 or 308 answer with a Location
+        header) before it returns the answer, also with allow_redirects=False and stream=True. The check
+        would last as long as such a body keeps coming, and a compressed body that breaks off raises
+        a RuntimeError there. The hook is called before requests looks at the header: without it
+        the answer is no redirect for requests, and its body is left alone.
+
+        :param response: The answer, as requests gives it to a hook together with the arguments of the send.
+        """
+        try:
+            response.headers.pop('Location', None)
+        except Exception:
+            pass
+
+    @staticmethod
     def _close(response) -> None:
         """
-        Closes the answer of the check and its connection. The check has not read its body: only requests
-        has, if the answer is a redirect (see check). Never raises.
+        Closes the answer of the check and its connection. Its body has not been read. Never raises.
         """
         try:
             response.close()

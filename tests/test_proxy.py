@@ -10,6 +10,7 @@ ProxyChecker is a fake one: no test waits.
 """
 import base64
 import codecs
+import gzip
 import http.client
 import importlib
 import json
@@ -224,10 +225,13 @@ class LocalServer(object):
     """
     A server on 127.0.0.1 that stands in for the proxy and the API host. It takes one connection and answers
     its requests with the given answers in turn (the last one for all later requests), recording their first lines.
+    With `closing` it closes the connection after the first answer: a body that is shorter than its
+    Content-Length then breaks off.
     """
 
-    def __init__(self, *answers):
+    def __init__(self, *answers, closing=False):
         self.answers = answers
+        self.closing = closing
         self.requests = []
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.socket.bind(('127.0.0.1', 0))
@@ -258,6 +262,8 @@ class LocalServer(object):
                 head, _, data = data.partition(b'\r\n\r\n')
                 self.requests.append(head.split(b'\r\n')[0].decode('latin1'))
                 connection.sendall(self.answers[min(len(self.requests), len(self.answers)) - 1])
+                if self.closing:
+                    return
 
     def close(self):
         """
@@ -271,8 +277,8 @@ class LocalServer(object):
 def local_server():
     servers = []
 
-    def _start(*answers):
-        servers.append(LocalServer(*answers))
+    def _start(*answers, **kwargs):
+        servers.append(LocalServer(*answers, **kwargs))
         return servers[-1]
 
     yield _start
@@ -1270,7 +1276,10 @@ def test_check_posts_to_the_api_host_without_redirects_and_closes_the_answer(che
     assert ProxyChecker.check(PROXIES) is True
     assert checker_post.requests == [(
         Config.API_HOST + '/',
-        {'proxies': PROXIES, 'timeout': Config.PROXY_CHECK_TIMEOUT, 'allow_redirects': False, 'stream': True}
+        {
+            'proxies': PROXIES, 'timeout': Config.PROXY_CHECK_TIMEOUT, 'allow_redirects': False, 'stream': True,
+            'hooks': {'response': ProxyChecker._drop_location}
+        }
     )]
     assert [response.closed for response in checker_post.responses] == [True]
 
@@ -1355,18 +1364,17 @@ def body_reads(monkeypatch):
     return statuses
 
 
-@pytest.mark.parametrize('answer, read', [
-    (b'HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 5\r\n\r\nmoved', [302]),
-    (b'HTTP/1.1 302 Found\r\nContent-Length: 5\r\n\r\nmoved', []),
-    (b'HTTP/1.1 200 OK\r\nLocation: /elsewhere\r\nContent-Length: 5\r\n\r\nmoved', []),
+@pytest.mark.parametrize('answer', [
+    b'HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 5\r\n\r\nmoved',
+    b'HTTP/1.1 302 Found\r\nContent-Length: 5\r\n\r\nmoved',
+    b'HTTP/1.1 200 OK\r\nLocation: /elsewhere\r\nContent-Length: 5\r\n\r\nmoved',
 ], ids=['redirect', '302-without-Location', '200-with-Location'])
-def test_requests_reads_the_body_of_a_redirect_and_the_check_reads_no_body(
-        real_post, local_server, monkeypatch, body_reads, capsys, answer, read
-):
+def test_check_through_requests_reads_no_body(real_post, local_server, monkeypatch, body_reads, capsys, answer):
     """
-    What the docstring of check() tells. The check itself reads no body. requests reads the body of
-    an answer that it could follow, a redirect status with a Location header, before it returns the answer:
-    also when it is told not to follow redirects and to leave the body (allow_redirects=False, stream=True).
+    What the docstring of check() tells. The check reads no body, and neither does requests. Left alone,
+    requests reads the body of an answer that it could follow, a redirect status with a Location header,
+    before it returns the answer: also when it is told not to follow redirects and to leave the body
+    (allow_redirects=False, stream=True). So the check takes the header from the answer first.
     """
     server = local_server(answer)
     monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:{}'.format(server.port))
@@ -1375,24 +1383,110 @@ def test_requests_reads_the_body_of_a_redirect_and_the_check_reads_no_body(
     assert ProxyChecker.check({'http': proxy_url, 'https': proxy_url}) is True
     server.close()
 
-    assert body_reads == read
+    assert body_reads == []
     assert len(server.requests) == 1
     assert lines(capsys) == []
 
 
-def test_docstring_of_check_tells_whose_body_is_read():
+def test_check_through_requests_does_not_wait_for_the_body_of_a_redirect(
+        real_post, local_server, monkeypatch, capsys
+):
     """
-    It said that the body of the answer is not read. That holds for the check, not for requests.
+    The server promises the page of a redirect and never sends it. requests would wait for it until the read
+    timeout, and the check would fail: the answer itself is enough, and its connection is closed.
+    """
+    server = local_server(b'HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 1000000\r\n\r\n')
+    monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:{}'.format(server.port))
+    monkeypatch.setattr(Config, 'PROXY_CHECK_TIMEOUT', (10, 2))
+    proxy_url = 'http://127.0.0.1:{}'.format(server.port)
+
+    assert ProxyChecker.check({'http': proxy_url, 'https': proxy_url}) is True
+    server.close()
+
+    assert len(server.requests) == 1
+    assert not server.thread.is_alive()
+    assert lines(capsys) == []
+
+
+def cut_gzip_redirect():
+    """
+    A 302 with a Location header and a compressed page that breaks off, when the server closes the connection
+    after it. requests read such a body itself and raised a RuntimeError: urllib3 refuses the read that
+    requests makes without decoding after the one with decoding has failed.
+    """
+    page = gzip.compress(b'<html>' + b'<p>Sign in to the network</p>' * 500 + b'</html>')
+    head = (
+        b'HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\n'
+        b'Content-Length: %d\r\n\r\n' % len(page)
+    )
+    return head + page[:len(page) * 2 // 3]
+
+
+def test_check_through_requests_passes_on_a_redirect_whose_compressed_body_breaks_off(
+        real_post, local_server, monkeypatch, capsys
+):
+    """
+    The answer of a captive portal or a broken proxy. It is an answer, so the proxy is reachable,
+    and nothing leaves the check.
+    """
+    server = local_server(cut_gzip_redirect(), closing=True)
+    monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:{}'.format(server.port))
+    proxy_url = 'http://127.0.0.1:{}'.format(server.port)
+
+    assert ProxyChecker.check({'http': proxy_url, 'https': proxy_url}) is True
+    server.close()
+
+    assert len(server.requests) == 1
+    assert lines(capsys) == []
+
+
+def test_telegram_with_a_proxy_that_answers_with_a_cut_compressed_redirect_does_not_raise(
+        real_wiring, real_post, local_server, monkeypatch, capsys
+):
+    """
+    The RuntimeError of requests left the check and so Telegram().
+    """
+    server = local_server(cut_gzip_redirect(), closing=True)
+    monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:{}'.format(server.port))
+    proxy_url = 'http://127.0.0.1:{}'.format(server.port)
+
+    tg = Telegram(TOKEN, CHAT_ID, proxy=Proxy('', '', '127.0.0.1', str(server.port)))
+    server.close()
+
+    assert tg.requests.proxies == {'http': proxy_url, 'https': proxy_url}
+    assert len(server.requests) == 1
+    assert lines(capsys) == []
+
+
+@pytest.mark.parametrize('name', ['Location', 'location'])
+def test_response_hook_of_the_check_takes_the_location_header_from_the_answer(name):
+    answer = requests.Response()
+    answer.status_code = 302
+    answer.headers[name] = '/elsewhere'
+    answer.headers['Server'] = 'nginx'
+    assert answer.is_redirect
+
+    assert ProxyChecker._drop_location(answer, timeout=(10, 10), stream=True) is None
+
+    assert dict(answer.headers) == {'Server': 'nginx'}
+    assert not answer.is_redirect
+
+
+@pytest.mark.parametrize('answer', [None, object(), SimpleNamespace(headers=None)], ids=['None', 'object', 'no-headers'])
+def test_response_hook_of_the_check_never_raises(answer):
+    assert ProxyChecker._drop_location(answer) is None
+
+
+def test_docstring_of_check_tells_that_no_body_is_read():
+    """
+    It said that requests itself reads the body of a redirect. requests does not see a redirect any more.
     """
     text = ' '.join(ProxyChecker.check.__doc__.split())
 
-    assert (
-        'requests itself reads the body of a redirect '
-        '(a 301, 302, 303, 307 or 308 answer with a Location header)'
-    ) in text
-    assert sorted(requests.models.REDIRECT_STATI) == [301, 302, 303, 307, 308]
-    assert 'the body of the answer is not read' not in text
-    assert 'which is not read' not in ' '.join(ProxyChecker._close.__doc__.split())
+    assert 'no body is read' in text
+    assert 'One body is read all the same' not in text
+    assert 'requests itself reads the body of a redirect' not in text
+    assert 'only requests has' not in ' '.join(ProxyChecker._close.__doc__.split())
 
 
 # ProxyChecker: the errors
@@ -1440,7 +1534,29 @@ def test_check_catches_the_same_errors_as_the_transport():
     assert proxy_checker_module.CHECK_ERRORS == request_module.NETWORK_ERRORS
 
 
-@pytest.mark.parametrize('error', [KeyboardInterrupt(), SystemExit(1), RuntimeError('a bug'), TypeError('a bug')],
+def test_runtime_error_of_the_request_is_a_failed_check_that_is_remembered(monkeypatch, capsys):
+    """
+    Not an error of the network: requests raised it for a redirect whose compressed body broke off, and may
+    raise it elsewhere. It left the check and so Telegram(), and inside post() the check was repeated with
+    every send. It is a failed check like any other one: one line, and no request before PROXY_RECHECK_TIME.
+    """
+    calls = []
+
+    def _post(*args, **kwargs):
+        calls.append(kwargs)
+        raise RuntimeError('Calling read(decode_content=False) is not supported: http://user:secret@10.0.0.1')
+
+    monkeypatch.setattr(proxy_checker_module, 'post', _post)
+
+    assert ProxyChecker.check(PROXIES) is False
+    assert ProxyChecker.check(dict(PROXIES)) is False
+
+    assert len(calls) == 1
+    assert ProxyChecker._checked_proxies == {} and len(ProxyChecker._failed_checks) == 1
+    assert lines(capsys) == [unreachable('RuntimeError')]
+
+
+@pytest.mark.parametrize('error', [KeyboardInterrupt(), SystemExit(1), TypeError('a bug')],
                          ids=lambda error: type(error).__name__)
 def test_check_does_not_swallow_other_errors(monkeypatch, capsys, error):
     def _post(*args, **kwargs):
@@ -1941,23 +2057,63 @@ def test_default_proxy_file_is_used_for_any_other_api_host(real_wiring, default_
     assert lines(capsys) == []
 
 
-def test_default_proxy_file_is_used_when_the_local_address_is_the_api_host_of_config(
-        real_wiring, default_file, checker_post, send_post, monkeypatch, capsys
+@pytest.mark.parametrize('api_host', [None, ''], ids=['None', 'empty'])
+@pytest.mark.parametrize('source', ['Config.API_HOST', 'TelegramRequests._API_HOST'])
+def test_default_proxy_file_is_not_used_when_the_local_address_is_not_given_as_the_argument(
+        real_wiring, default_file, checker_post, send_post, json_reads, clock, monkeypatch, capsys, source, api_host
 ):
     """
-    Only the api_host argument leaves the file out. With Config.API_HOST the proxy check asks the same
-    address through the proxy, so a proxy that passes it does reach that server.
+    The rule looks at the address the requests of the object go to, wherever it comes from: without
+    the api_host argument that is Config.API_HOST. Only the argument was looked at, so the token of a bot
+    on a local Bot API server set up through Config went to the proxy of the file.
+    """
+    if source == 'Config.API_HOST':
+        monkeypatch.setattr(Config, 'API_HOST', LOCAL_HOST + '/')
+    else:
+        monkeypatch.setattr(TelegramRequests, '_API_HOST', LOCAL_HOST)
+    write_json(default_file, CONFIG)
+
+    tg = Telegram(TOKEN, CHAT_ID, api_host=api_host)
+
+    assert (tg.requests.tg_host, tg.requests.proxies) == (LOCAL_HOST, {})
+    assert tg.send_message('report') is True
+    clock.now += Config.PROXY_RECHECK_TIME
+    assert tg.send_message('report') is True
+
+    assert send_post.proxies == [{}, {}]
+    assert (json_reads, checker_post.calls) == ([], [])
+    assert lines(capsys) == []
+
+
+def test_default_proxy_file_is_used_for_another_api_host_when_the_api_host_of_config_is_local(
+        real_wiring, default_file, checker_post, monkeypatch, capsys
+):
+    """
+    The argument is the address of the requests then, and Config.API_HOST is not looked at.
     """
     monkeypatch.setattr(Config, 'API_HOST', LOCAL_HOST)
     write_json(default_file, CONFIG)
 
-    tg = Telegram(TOKEN, CHAT_ID)
+    tg = Telegram(TOKEN, CHAT_ID, api_host='http://bot-api.example:8081')
 
-    assert (tg.requests.tg_host, tg.requests.proxies) == (LOCAL_HOST, PROXIES)
-    assert tg.send_message('report') is True
-    assert send_post.proxies == [PROXIES]
-    assert [url for url, _ in checker_post.requests] == [LOCAL_HOST + '/']
-    assert lines(capsys) == [VIA_PROXY]
+    assert (tg.requests.tg_host, tg.requests.proxies) == ('http://bot-api.example:8081', PROXIES)
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == []
+
+
+def test_proxy_object_and_proxy_file_are_used_when_the_api_host_of_config_is_local(
+        real_wiring, tmp_path, default_file, checker_post, monkeypatch, capsys
+):
+    """
+    A proxy that the caller gives is in force for any address, as with the api_host argument.
+    """
+    monkeypatch.setattr(Config, 'API_HOST', LOCAL_HOST)
+    path = write_json(tmp_path / 'proxy.json', config_with(ip='10.0.0.2'))
+    url = 'http://user:secret@10.0.0.2:3128'
+
+    assert Telegram(TOKEN, CHAT_ID, proxy=Proxy('user', 'secret', '10.0.0.1', '3128')).requests.proxies == PROXIES
+    assert Telegram(TOKEN, CHAT_ID, proxy_file=path).requests.proxies == {'http': url, 'https': url}
+    assert lines(capsys) == []
 
 
 def test_proxy_object_is_used_for_an_api_host_of_this_machine(

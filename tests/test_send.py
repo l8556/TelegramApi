@@ -458,8 +458,11 @@ def fake_http(monkeypatch, *results):
     calls = []
 
     def _post(url, data=None, headers=None, proxies=None, timeout=None, allow_redirects=True, stream=False,
-              **unexpected):
+              hooks=None, **unexpected):
         assert not unexpected, 'requests.post got unexpected arguments: {}'.format(sorted(unexpected))
+        assert hooks == {'response': TelegramRequests._drop_location}, (
+            'requests.post reads the body of a redirect itself: hooks={!r}'.format(hooks)
+        )
         assert allow_redirects is False, 'requests.post must not follow redirects: allow_redirects={!r}'.format(
             allow_redirects
         )
@@ -505,7 +508,8 @@ def test_proxy_check_passes_timeout_and_returns_true(monkeypatch):
 
     assert ProxyChecker.check(proxies) is True
     assert calls == [((Config.API_HOST + '/',), {
-        'proxies': proxies, 'timeout': Config.PROXY_CHECK_TIMEOUT, 'allow_redirects': False, 'stream': True
+        'proxies': proxies, 'timeout': Config.PROXY_CHECK_TIMEOUT, 'allow_redirects': False, 'stream': True,
+        'hooks': {'response': ProxyChecker._drop_location}
     })]
 
 
@@ -593,7 +597,8 @@ def test_proxy_check_returns_false_when_proxy_url_cannot_be_parsed(monkeypatch, 
     assert ProxyChecker.check(proxies) is False
     assert ProxyChecker.check(dict(proxies)) is False
     assert calls == [{
-        'proxies': proxies, 'timeout': Config.PROXY_CHECK_TIMEOUT, 'allow_redirects': False, 'stream': True
+        'proxies': proxies, 'timeout': Config.PROXY_CHECK_TIMEOUT, 'allow_redirects': False, 'stream': True,
+        'hooks': {'response': ProxyChecker._drop_location}
     }]
 
 
@@ -1134,22 +1139,46 @@ class NotJson(object):
 def test_media_group_refuses_a_parse_mode_that_json_cannot_write(tmp_path, monkeypatch, log_calls, capsys, parse_mode):
     """
     The parse mode of the caption is written into the JSON of the media items: bytes, a set or an object
-    raised TypeError out of the send. Such a value is refused like a wrong media type, before a file is opened
-    or compressed.
+    raised TypeError out of the send. Such a value is refused where it would be written: when the paths were
+    looked at and there are files to send with the caption. A path that cannot be sent has its line first,
+    no file is opened for a request and nothing is sent.
     """
     opened = track_open(monkeypatch, document_module)
-    monkeypatch.setattr(tempfile, 'mkdtemp', failing(AssertionError('a temp directory was made')))
-    monkeypatch.setattr(document_module.File, 'compress', failing(AssertionError('a file was compressed')))
-    directory, _ = make_dir(tmp_path)
-    paths = make_files(tmp_path, 2) + [str(directory), str(tmp_path / 'missing.txt')]
+    missing = str(tmp_path / 'missing.txt')
+    paths = make_files(tmp_path, 2) + [missing]
     fake = FakeRequests(True)
 
     assert MediaGroup(fake, str(tmp_path)).send(paths, 'report', parse_mode=parse_mode) is False
 
-    reason = 'Media group was not sent: the parse mode must be a str, not {!r}'.format(parse_mode)
+    reasons = [
+        'File skipped: {}: the file does not exist'.format(missing),
+        'Media group was not sent: the parse mode must be a str, not {!r}'.format(parse_mode),
+    ]
     assert fake.calls == [] and opened == []
+    assert log_calls == [('|WARNING| ' + reason, 'red') for reason in reasons]
+    assert plain(capsys.readouterr().out) == ''.join('|WARNING| ' + reason + '\n' for reason in reasons)
+    assert fake.last_error == '; '.join(reasons)
+
+
+def test_media_group_whose_files_are_all_skipped_sends_the_message_whatever_the_parse_mode_is(
+        tmp_path, log_calls, capsys
+):
+    """
+    No media item is written then, so there is no parse mode to refuse: the path has its line and the message
+    that there are no files is sent with the caption, like without paths. A parse mode that JSON cannot write
+    was refused before the files were looked at: neither the line of the path nor the message came.
+    """
+    missing = str(tmp_path / 'missing.txt')
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake, str(tmp_path)).send([missing], 'nightly', parse_mode=b'HTML') is False
+
+    reason = 'File skipped: {}: the file does not exist'.format(missing)
+    assert [(call.mode, call.data) for call in fake.calls] == [
+        ('sendMessage', {'chat_id': CHAT_ID, 'text': 'No files to send. nightly', 'parse_mode': b'HTML'})
+    ]
     assert log_calls == [('|WARNING| ' + reason, 'red')]
-    assert plain(capsys.readouterr().out) == '|WARNING| ' + reason + '\n'
+    assert plain(capsys.readouterr().out) == '|WARNING| ' + reason + '\nNo files to send. nightly\n'
     assert fake.last_error == reason
 
 
@@ -4840,6 +4869,26 @@ def test_telegram_send_media_group_refuses_a_parse_mode_that_json_cannot_write(
     assert calls == [] and opened == []
     assert tg.last_error == reason
     assert plain(capsys.readouterr().out) == '|WARNING| ' + reason + '\n'
+
+
+def test_telegram_send_media_group_whose_files_are_all_skipped_sends_the_message_with_a_parse_mode_of_bytes(
+        tmp_path, monkeypatch, capsys
+):
+    """
+    As before the parse mode was checked: the line of the path, and the message with the parse mode.
+    """
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    missing = str(tmp_path / 'missing.txt')
+    tg = Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0)
+
+    assert tg.send_media_group([missing], 'nightly', parse_mode=b'HTML') is False
+
+    reason = 'File skipped: {}: the file does not exist'.format(missing)
+    assert [call.fields for call in calls] == [
+        {'chat_id': CHAT_ID, 'text': 'No files to send. nightly', 'parse_mode': 'HTML'}
+    ]
+    assert tg.last_error == reason
+    assert plain(capsys.readouterr().out) == '|WARNING| ' + reason + '\nNo files to send. nightly\n'
 
 
 def test_telegram_send_media_group_that_telegram_cannot_parse_arrives_with_a_plain_caption(

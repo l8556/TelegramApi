@@ -27,7 +27,7 @@ class Telegram:
         seconds, with its own timeouts (Config.PROXY_CHECK_TIMEOUT).
     :param proxy_file: Path to a JSON file containing proxy settings (see ProxyFile). It is used when no proxy
         is given. Default is None: ~/.telegram/proxy.json, which is also used when the path is not a file.
-        With an api_host of this machine ~/.telegram/proxy.json is not used in either case: see api_host.
+        When the requests go to this machine ~/.telegram/proxy.json is not used in either case: see api_host.
     :param max_request_attempts: Maximum number of attempts to send one request. Default is 10.
     :param interval: Interval between retries in seconds. Default is 5 seconds.
     :param timeout: Timeout of one request: (connect, read) in seconds or one number for both.
@@ -47,6 +47,7 @@ class Telegram:
     :param api_host: Address of the Bot API server, for example of a local one: 'http://127.0.0.1:8081'.
         Default is Config.API_HOST. For an address of this machine (localhost, 127.0.0.0/8 or ::1)
         the proxy of the default file ~/.telegram/proxy.json is not used: it is there to reach Telegram.
+        That holds for the address the requests go to, also when it is the one of Config.API_HOST.
         A proxy and a proxy_file that is a file are used for any address.
     :raises ValueError: If one of the five settings from max_request_attempts to unconfirmed_retries is not
         a number (a whole number for max_request_attempts and unconfirmed_retries), if interval is negative,
@@ -159,11 +160,15 @@ class Telegram:
             with a request of its own after the group for any other media type.
         :param media_type: Type of media: 'photo', 'video', 'audio' or 'document'. Default is 'document'.
             With any other value one line says so, nothing is sent and the result is False.
+            Without paths the media type is not looked at.
         :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML').
             Default is None: Config.DEFAULT_PARSE_MOD, which is 'Markdown'.
             An empty string or False means plain text. A caption that Telegram cannot parse in its parse mode
-            is sent once more as plain text. With a value that cannot be written into the JSON of the request
-            (bytes, a set) one line says so, nothing is sent and the result is False.
+            is sent once more as plain text. A value that cannot be written into the JSON of the request
+            (bytes, a set) is refused when there is a caption that was not cut and a file to send with it:
+            one line says so, after the lines of the paths that cannot be sent, nothing is sent and
+            the result is False. Without a caption, with one that was cut and when the message
+            'No files to send.' is sent, the value is not refused.
         :param max_request_attempts: Maximum number of attempts to send each chunk of the media group.
             Default is None: the max_request_attempts given to the constructor.
         :return: True if every file was delivered, and the full caption when there was one to send.

@@ -49,28 +49,50 @@ class File:
                 log(f'|INFO| Compressing dir: {path}', style='green')
                 # Only the archive itself is left out, when it is inside the directory:
                 # another file with its name is a file of the directory
-                archive = File._get_real_path(_archive_path)
-
                 for file in File.get_paths(path):
-                    if os.path.basename(file) not in File.EXCEPTIONS and File._get_real_path(file) != archive:
+                    if os.path.basename(file) not in File.EXCEPTIONS and not File._is_same_file(file, _archive_path):
                         _zip.write(file, os.path.relpath(file, path), compress_type=compress_type)
 
                 if delete:
                     for obj in os.listdir(path):
-                        if File._get_real_path(join(path, obj)) != archive:
+                        if not File._is_same_file(join(path, obj), _archive_path):
                             File._delete_object(join(path, obj))
 
             else:
                 log(f'|INFO| Compressing file: {path}', style='green')
                 _zip.write(path, os.path.basename(Str.delete_last_slash(path)), compress_type=compress_type)
-                File.delete(path) if delete else ...
+                # Not File.delete: a star at the end of the name is a part of the name here
+                File._delete_object(path) if delete else ...
+
+    @staticmethod
+    def _is_same_file(path: str, other_path: str) -> bool:
+        """
+        Tells whether two paths are one file. Their real forms are compared first (see _get_real_path),
+        and where these differ, the files themselves, as os.path.samefile does it: on a file system that
+        does not tell the letter cases apart 'LOGS/a' is the file 'logs/a' on every system, but only
+        on Windows the real forms say so. A path that cannot be asked is another file.
+
+        :param path: Path to a file or directory.
+        :param other_path: Path to the other one.
+        """
+        if File._get_real_path(path) == File._get_real_path(other_path):
+            return True
+
+        try:
+            stat, other_stat = os.stat(path), os.stat(other_path)
+        except OSError:
+            return False
+
+        # A file system that numbers no files gives 0 for every file: nothing can be told from that
+        return bool(stat.st_ino) and os.path.samestat(stat, other_stat)
 
     @staticmethod
     def _get_real_path(path: str) -> str:
         """
         Returns the path in the form that every way to write it gives: absolute, with its links followed,
-        and in lower case where the case of a name does not matter (Windows). Two paths of one file
-        are equal in this form.
+        and in lower case on Windows, where the case of a name does not matter. Two paths of one file
+        are equal in this form, except where a file has more names than its path shows: a file system
+        outside Windows that does not tell the letter cases apart, a hard link.
 
         :param path: Path to the file or directory.
         """
@@ -85,7 +107,9 @@ class File:
         is emptied and kept, a directory given in any other way is deleted with its contents.
         With stars, a directory is deleted only if they follow its name ('dir*'). 'dir/.*', '.*' and '..*'
         delete nothing: without the stars they are the directory itself, the current directory and its parent.
-        Neither does 'dir.*' on Windows, where 'dir.' is the directory dir.
+        Neither do 'dir.*' and 'C:*' on Windows, where 'dir.' is the directory dir and 'C:' the current
+        directory of the drive C, which can be its root. The same holds for a file: 'file*' deletes it,
+        and 'file.*' deletes nothing on Windows, where 'file.' is the file itself.
 
         :param path: Path(s) to the file(s) or directory(ies) to delete. Can be a string, tuple, or list.
         :param stdout: If True, prints a message to standard output upon successful deletion. Default is False.
@@ -101,10 +125,11 @@ class File:
             object_path = _path.rstrip("*")
             separators = tuple(separator for separator in (os.sep, os.altsep) if separator)
             contents_only = isdir(object_path) and _path != object_path and object_path.endswith(separators)
-            # 'dir/.*' or '..*': the stars follow what is not the name of a directory, so there is nothing to delete
-            unnamed_dir = _path != object_path and not contents_only and File._is_unnamed_dir(object_path)
+            # 'dir/.*' or '..*': the stars follow what is not the name of a directory or a file, so there is
+            # nothing to delete
+            unnamed = _path != object_path and not contents_only and File._is_unnamed(object_path)
 
-            if unnamed_dir or not os.path.exists(object_path):
+            if unnamed or not os.path.exists(object_path):
                 if stderr:
                     log(f"|DELETE WARNING| File not exist: {object_path}", style='bold red', stderr=True)
                 continue
@@ -121,15 +146,25 @@ class File:
                 log(f'|INFO| Deleted: {_path}', style='green')
 
     @staticmethod
-    def _is_unnamed_dir(object_path: str) -> bool:
+    def _is_unnamed(object_path: str) -> bool:
         """
-        Tells whether the path is a directory and does not end with its name: 'dir/.' and '..', which are
-        the directory itself and its parent. On Windows also 'dir.' and 'dir/...', because the dots and
-        the spaces at the end of a name are dropped there, and 'C:', the current directory of the drive.
+        Tells whether the path does not end with the name of what it leads to: 'dir/.' and '..', which are
+        the directory itself and its parent. On Windows also 'dir.', 'dir/...' and 'file.', because the dots
+        and the spaces at the end of a name are dropped there, and 'C:', the current directory of the drive:
+        that path has no name at all, and the directory can be the root of the drive.
+        A path that cannot be made absolute (a relative path when the current directory was deleted)
+        counts as such too: there is nothing to delete.
 
         :param object_path: Path to the file or directory.
         """
-        return isdir(object_path) and os.path.basename(object_path) != os.path.basename(os.path.abspath(object_path))
+        name = os.path.basename(object_path)
+        if not name:
+            return True
+
+        try:
+            return name != os.path.basename(os.path.abspath(object_path))
+        except (OSError, ValueError):
+            return True
 
     @staticmethod
     def _delete_object(object_path: str) -> None:

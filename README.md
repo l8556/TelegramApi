@@ -174,8 +174,11 @@ A path is a `str`, `bytes` or `os.PathLike`.
 
 `send_media_group` takes the media types `'photo'`, `'video'`, `'audio'`
 and `'document'` (the default). Any other value is refused with one line
-before a file is opened. So is a `parse_mode` of its caption
-that cannot be written as JSON, for example `bytes`.
+before a file is opened, when there are paths.
+A `parse_mode` that cannot be written as JSON, for example `bytes`,
+is refused with one line too, and nothing is sent. It is refused
+only where it is written: when there is a caption that was not cut
+and a file to send with it, after the paths were looked at.
 The files are sent in chunks, one request for each:
 a chunk has at most 10 files and at most 45 MB,
 and a file bigger than that is sent alone.
@@ -262,6 +265,8 @@ With an `api_host` on this machine (`localhost`, `127.x.x.x` or `::1`),
 such as a local Bot API server, `~/.telegram/proxy.json` is not used,
 also not in place of a `proxy_file` that does not exist:
 its proxy is there to reach Telegram.
+The address the requests go to decides: the `api_host` parameter,
+or `telegram.Config.API_HOST` when the parameter is not given.
 A `Proxy` object and an existing `proxy_file` are used
 for a local `api_host` too.
 

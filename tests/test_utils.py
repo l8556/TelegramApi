@@ -888,6 +888,46 @@ def test_delete_with_star_after_another_spelling_of_a_dir_deletes_nothing(tmp_pa
     assert captured.err == '|DELETE WARNING| File not exist: {}\n'.format((str(src) + tail).rstrip('*'))
 
 
+@pytest.mark.parametrize('tail', ['.*', '..*', ' *'], ids=['dot', 'two-dots', 'space'])
+def test_delete_with_star_after_another_spelling_of_a_file_deletes_nothing(tmp_path, capsys, deletions, tail):
+    """
+    The rule of the directories holds for a file. On Windows 'a.txt.' is the file a.txt, and 'a.txt.*' deleted it:
+    the stars do not follow the name of the file. On other systems there is no such path at all.
+    """
+    src = make_file(tmp_path / 'logs' / 'a.txt')
+    make_file(tmp_path / 'logs' / 'a.txt.bak')
+    before = tree(tmp_path)
+
+    File.delete(str(src) + tail, stdout=True, stderr=True)
+
+    assert deletions == []
+    assert tree(tmp_path) == before
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == '|DELETE WARNING| File not exist: {}\n'.format((str(src) + tail).rstrip('*'))
+
+
+def test_delete_with_star_after_a_path_that_is_a_file_under_another_name_deletes_nothing(
+        tmp_path, monkeypatch, capsys, deletions
+):
+    """
+    The same on every system: os.path answers for 'a.txt.' as Windows does, where it is the file a.txt.
+    """
+    src = make_file(tmp_path / 'logs' / 'a.txt')
+    spelled = str(src) + '.'
+    real_exists, real_abspath = os.path.exists, os.path.abspath
+    monkeypatch.setattr(file_module.os.path, 'exists', lambda path: path == spelled or real_exists(path))
+    monkeypatch.setattr(
+        file_module.os.path, 'abspath', lambda path: str(src) if path == spelled else real_abspath(path)
+    )
+
+    File.delete(spelled + '*', stdout=True, stderr=True)
+
+    assert deletions == []
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ('', '|DELETE WARNING| File not exist: {}\n'.format(spelled))
+
+
 def test_delete_with_star_after_a_drive_keeps_the_current_dir(tmp_path, monkeypatch, capsys, deletions):
     """
     On Windows 'C:' is the current directory of the drive C. Where paths have no drive the path is a lone star.
@@ -905,6 +945,60 @@ def test_delete_with_star_after_a_drive_keeps_the_current_dir(tmp_path, monkeypa
     captured = capsys.readouterr()
     assert captured.out == ''
     assert captured.err.strip() == ('|DELETE WARNING| File not exist: ' + drive).strip()
+
+
+def test_delete_with_star_after_a_drive_whose_current_dir_is_its_root_deletes_nothing(monkeypatch, capsys, deletions):
+    """
+    The current directory of a drive is its root until a directory of the drive is entered: 'Q:' is then
+    the whole drive, and without the star the path has no name at all. The drive is made up: os.path answers
+    for it as Windows does, and nothing but the recorder can be asked to delete it.
+    """
+    drive, root = 'Q:', 'Q:' + BACKSLASH
+    real_isdir, real_exists = os.path.isdir, os.path.exists
+    real_abspath, real_basename = os.path.abspath, os.path.basename
+    monkeypatch.setattr(file_module, 'isdir', lambda path: path == drive or real_isdir(path))
+    monkeypatch.setattr(file_module.os.path, 'exists', lambda path: path == drive or real_exists(path))
+    monkeypatch.setattr(file_module.os.path, 'abspath', lambda path: root if path == drive else real_abspath(path))
+    monkeypatch.setattr(
+        file_module.os.path, 'basename', lambda path: '' if path in (drive, root) else real_basename(path)
+    )
+
+    File.delete(drive + '*', stdout=True, stderr=True)
+
+    assert deletions == []
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ('', '|DELETE WARNING| File not exist: Q:\n')
+
+
+@pytest.mark.parametrize('error', [FileNotFoundError(2, 'No such file or directory'), ValueError('bad path')],
+                         ids=['no-current-dir', 'value-error'])
+@pytest.mark.parametrize('as_list', [False, True], ids=['one-path', 'list'])
+def test_delete_with_star_does_not_raise_when_the_path_cannot_be_made_absolute(
+        tmp_path, monkeypatch, capsys, deletions, error, as_list
+):
+    """
+    Outside Windows a relative path cannot be made absolute when the current directory was deleted:
+    os.path.abspath raises there. Nothing is deleted, the usual line is printed, and the paths
+    after it in a list are still handled.
+    """
+    make_file(tmp_path / 'logs' / 'a.txt')
+    kept = tmp_path / 'kept.txt'
+    make_file(kept)
+    monkeypatch.chdir(tmp_path)
+    real_abspath = os.path.abspath
+
+    def abspath(path):
+        if path == 'logs':
+            raise error
+        return real_abspath(path)
+
+    monkeypatch.setattr(file_module.os.path, 'abspath', abspath)
+
+    File.delete(['logs*', str(kept)] if as_list else 'logs*', stdout=True, stderr=True)
+
+    assert deletions == ([str(kept)] if as_list else [])
+    captured = capsys.readouterr()
+    assert captured.err.splitlines()[0] == '|DELETE WARNING| File not exist: logs'
 
 
 @pytest.mark.parametrize('name', ['.cache', '..data', 'logs.d'], ids=['hidden', 'two-dots', 'dot-inside'])
@@ -970,6 +1064,28 @@ def test_compress_dir_with_delete_takes_a_star_in_a_name_as_a_part_of_the_name(t
 
     assert sorted(deletions) == [str(src / 'a.txt'), str(src / 'sub')]
     assert zip_names(src / 'logs.zip') == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt']
+
+
+def test_compress_file_with_delete_takes_a_star_in_its_name_as_a_part_of_the_name(tmp_path, monkeypatch, deletions):
+    """
+    A file named 'x*' was deleted without its star: the file or the directory 'x' next to it was deleted,
+    and the file that was compressed stayed. Such a name cannot be created on Windows, so os.path and
+    the archive are told that the file is there, and the file 'x' is a real one.
+    """
+    neighbour = make_file(tmp_path / 'logs' / 'x')
+    starred = str(neighbour) + '*'
+    written = []
+    real_exists, real_isfile = os.path.exists, os.path.isfile
+    monkeypatch.setattr(file_module.os.path, 'exists', lambda path: path == starred or real_exists(path))
+    monkeypatch.setattr(file_module.os.path, 'isfile', lambda path: path == starred or real_isfile(path))
+    monkeypatch.setattr(
+        zipfile.ZipFile, 'write', lambda self, filename, arcname=None, compress_type=None: written.append(filename)
+    )
+
+    File.compress(starred, str(tmp_path / 'out.zip'), delete=True)
+
+    assert written == [starred]
+    assert deletions == [starred]
 
 
 # ---------------------------------------------------------------- File.compress: files named like the archive
@@ -1046,4 +1162,60 @@ def test_compress_dir_with_delete_keeps_the_archive_inside_it_that_is_given_by_a
     File.compress('logs', str(src / 'out.zip'), delete=True)
 
     assert sorted(deletions) == [os.path.join('logs', 'a.txt'), os.path.join('logs', 'sub')]
+    assert zip_names(src / 'out.zip') == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt']
+
+
+def link_to_archive(archive, link):
+    """
+    Gives the archive a second name before it is written: writing it anew keeps the file, so the link is
+    the archive itself under another name. A file system without such links cannot show the case.
+    """
+    make_file(archive, 'an old archive')
+
+    try:
+        os.link(str(archive), str(link))
+    except (OSError, NotImplementedError, AttributeError):
+        pytest.skip('the file system of tmp_path has no hard links')
+
+
+def test_compress_dir_does_not_pack_the_archive_inside_it_under_another_name_of_the_file(tmp_path):
+    """
+    The archive is told from the files of the directory by the file itself, where the two paths cannot tell:
+    on a file system that does not tell the letter cases apart 'LOGS/out.zip' is the archive of 'logs' on
+    every system, but only on Windows the paths say so. A second name of the file stands in for that here,
+    because it is there on every system: the archive was packed into itself under it.
+    """
+    src = make_tree(tmp_path / 'logs')
+    link_to_archive(src / 'out.zip', src / 'same.zip')
+
+    File.compress(str(src), str(src / 'out.zip'))
+
+    assert zip_names(src / 'out.zip') == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt']
+
+
+def test_compress_dir_with_delete_keeps_the_archive_inside_it_under_another_name_of_the_file(tmp_path, deletions):
+    src = make_tree(tmp_path / 'logs')
+    link_to_archive(src / 'out.zip', src / 'same.zip')
+
+    File.compress(str(src), str(src / 'out.zip'), delete=True)
+
+    assert sorted(deletions) == [str(src / 'a.txt'), str(src / 'sub')]
+
+
+def test_compress_dir_packs_every_file_where_the_file_system_numbers_no_files(tmp_path, monkeypatch):
+    """
+    Some file systems give every file the number 0. Nothing can be told from that: the files are then told
+    from the archive by their paths alone, and all of them are packed.
+    """
+    src = make_tree(tmp_path / 'logs')
+    real_stat = os.stat
+
+    def _stat(path, *args, **kwargs):
+        result = real_stat(path, *args, **kwargs)
+        return os.stat_result(result[:1] + (0,) + result[2:])
+
+    monkeypatch.setattr(file_module.os, 'stat', _stat)
+
+    File.compress(str(src), str(src / 'out.zip'))
+
     assert zip_names(src / 'out.zip') == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt']

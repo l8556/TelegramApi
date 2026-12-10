@@ -990,8 +990,8 @@ def test_server_sends_broken_location_byte_for_byte(server, location):
 def test_redirect_with_broken_location_does_not_raise(server, tmp_path, post_calls, capsys, location):
     """
     requests reads the Location even with allow_redirects=False (it prepares Response.next) and raises ValueError
-    on these. send_message and send_media_group must still finish without raising, post() must return False, and
-    the Location must never be requested.
+    on these, so post() takes the header from the answer first. send_message and send_media_group must finish
+    without raising, post() must return False, and the Location must never be requested.
     """
     path = write_file(tmp_path / 'report.csv')
     server.responses.extend([redirect_to(location)] * 4)
@@ -1018,7 +1018,8 @@ def test_redirect_with_broken_location_does_not_raise(server, tmp_path, post_cal
 def test_redirect_with_broken_location_is_sent_once(server, tmp_path, capsys, location):
     """
     requests raises ValueError on a Location it cannot parse (it prepares Response.next even with
-    allow_redirects=False). post() does not retry a ValueError, so each 3xx is requested once.
+    allow_redirects=False). It does not see the Location: post() takes the header from the answer first.
+    So the answer is a 3xx like any other one: it is rejected with its status and requested once.
     """
     path = write_file(tmp_path / 'report.csv')
     server.responses.extend([redirect_to(location)] * 4)
@@ -1030,11 +1031,11 @@ def test_redirect_with_broken_location_is_sent_once(server, tmp_path, capsys, lo
 
     assert results == [False, False]
     assert [request.path for request in server.requests] == [MESSAGE_PATH, MEDIA_GROUP_PATH]
-    lines = log_lines(capsys.readouterr().out)
-    assert len(lines) == 3, lines
-    assert lines[0].startswith("|WARNING| Unable to send 'sendMessage': ")
-    assert lines[1].startswith("|WARNING| Unable to send 'sendMediaGroup' with files: report.csv: ")
-    assert lines[2] == '|WARNING| Media group chunk 1/1 was not sent'
+    assert log_lines(capsys.readouterr().out) == [
+        "|WARNING| Telegram rejected 'sendMessage': HTTP 302: <html>Found</html>",
+        "|WARNING| Telegram rejected 'sendMediaGroup' with files: report.csv: HTTP 302: <html>Found</html>",
+        '|WARNING| Media group chunk 1/1 was not sent',
+    ]
     os.remove(path)  # On Windows a file that is still open cannot be removed
 
 

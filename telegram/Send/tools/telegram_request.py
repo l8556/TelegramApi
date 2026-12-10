@@ -32,7 +32,7 @@ from ...config import Config
 # Errors raised while talking to Telegram. RequestException covers ConnectTimeout, ReadTimeout, ConnectionError,
 # ChunkedEncodingError, SSLError and ProxyError; the rest are low-level errors that requests may let through.
 # ValueError and OverflowError are caught too but never retried: they fail the same way every time (InvalidURL,
-# MissingSchema, an invalid timeout, a proxy url or a redirect Location that urllib cannot parse).
+# MissingSchema, an invalid timeout, a proxy url that urllib cannot parse).
 # A RuntimeError of requests.post is not one of them: post() catches it on its own and never retries it.
 NETWORK_ERRORS = (RequestException, Urllib3HTTPError, HTTPException, OSError, ValueError, OverflowError)
 MAX_ERROR_LENGTH = 500
@@ -425,8 +425,7 @@ class TelegramRequests:
         has begun is not cut short: it ends by its timeout, so post() can return later than the limit by
         one connect and one read timeout. The time to resolve the host name is not limited at all:
         the system does it, before the connect timeout starts. A peer that sends its status line and
-        headers byte by byte is limited only by the read timeout of every read. So is the body of
-        a redirect (a 3xx answer with a Location header): requests reads it itself, whatever its size.
+        headers byte by byte is limited only by the read timeout of every read.
         The check of a proxy that post() may make first (see post()) is not a part of the limit:
         it has its own timeouts, and the limit starts after it.
         Default is Config.MAX_SEND_TIME.
@@ -436,7 +435,8 @@ class TelegramRequests:
     :param api_host: Address of the Bot API server, for example of a local one: 'http://127.0.0.1:8081'.
         Default is Config.API_HOST, read when the object is created. For an address of this machine
         (localhost, 127.0.0.0/8 or ::1) the proxy of the default file ~/.telegram/proxy.json is not used:
-        it is there to reach Telegram. A proxy and a proxy_file that is a file are used for any address.
+        it is there to reach Telegram. That holds for the address the requests go to, also when it is
+        the one of Config.API_HOST. A proxy and a proxy_file that is a file are used for any address.
     :raises ValueError: If one of the five settings from max_request_attempts to unconfirmed_retries is not
         a number (a whole number for max_request_attempts and unconfirmed_retries), if interval is negative,
         or if timeout or max_send_time is not above zero.
@@ -474,9 +474,10 @@ class TelegramRequests:
         self.last_error: Optional[str] = None
         self.auth = Auth(token=token, chat_id=chat_id)
         self.tg_host = Str.delete_last_slash(str(api_host or self._API_HOST or Config.API_HOST))
-        # The proxy of the default proxy file is there to reach Telegram: it is not used for an api_host
-        # of this machine, where a local Bot API server listens
-        self._use_default_proxy_file = not self._is_local(api_host)
+        # The proxy of the default proxy file is there to reach Telegram: it is not used when the requests
+        # go to this machine, where a local Bot API server listens. The address they go to is looked at,
+        # whether it comes from api_host or from Config.API_HOST
+        self._use_default_proxy_file = not self._is_local(self.tg_host)
         self._proxy_source = (proxy, proxy_file)
         self.proxies: dict = self._get_proxies(proxy, proxy_file)
         _TOKEN_FILTER.add(self.auth.token)
@@ -490,6 +491,9 @@ class TelegramRequests:
         that got no answer may have been accepted by Telegram, so it is sent again only unconfirmed_retries times
         (a request without a body is not counted). An upload that is still going on when max_send_time has
         passed is stopped, and no further attempt is made.
+
+        A redirect is not followed: a 3xx answer is not retried either. Its Location header is taken from
+        the answer before requests looks at it (see _drop_location), so its body is read like any other one.
 
         The request is accepted when the answer has the status 200 and its body is a JSON object with
         "ok": true. A 200 with any other body (a page of a gateway, "ok": false, a body over
@@ -582,12 +586,14 @@ class TelegramRequests:
                     proxies=self.proxies,
                     timeout=self._get_timeout(remaining),
                     allow_redirects=False,
-                    stream=True
+                    stream=True,
+                    hooks={'response': self._drop_location}
                 )
             except RuntimeError as e:
-                # Not an error of the network. requests reads the body of a redirect (a 3xx answer with
-                # a Location header) itself, and urllib3 refuses the read it makes after a compressed body
-                # that broke off. An answer has come, so the request is not sent again
+                # Not an error of the network, and not expected. requests raised it for a redirect whose
+                # compressed body broke off, when it still read the body of a redirect itself (see
+                # _drop_location). Whatever raises it now must not leave post(). An answer may have come,
+                # so the request is not sent again
                 last_error = self._error_text(e)
                 return self._fail(f"|WARNING| Unable to send {target}: {last_error}", last_error)
             except NETWORK_ERRORS as e:
@@ -665,6 +671,25 @@ class TelegramRequests:
             return self._fail(f"|WARNING| Telegram send was not confirmed after {elapsed}: {last_error}", last_error)
 
         return self._fail(f"|WARNING| Telegram send failed after {elapsed}: {last_error}", last_error)
+
+    @staticmethod
+    def _drop_location(response, *args, **kwargs) -> None:
+        """
+        A response hook of requests: takes the Location header away from the answer. Never raises.
+
+        requests reads the whole body of a redirect (a 3xx answer with a Location header) before it returns
+        the answer, also with allow_redirects=False and stream=True: it prepares the request that would
+        follow. No limit of post() holds for that reading, and it raises what is no error of the network:
+        a RuntimeError for a compressed body that breaks off, a ValueError for a Location that cannot be
+        parsed. The hook is called before requests looks at the header. Without it the answer is no redirect
+        for requests, and post() reads its body itself: in blocks, up to MAX_ANSWER_SIZE and max_send_time.
+
+        :param response: The answer, as requests gives it to a hook together with the arguments of the send.
+        """
+        try:
+            response.headers.pop('Location', None)
+        except Exception:
+            pass
 
     def _fail(self, line: str, reason: str) -> bool:
         """
@@ -1028,8 +1053,7 @@ class TelegramRequests:
         the timeout of the socket is cut to the time left. A block that takes more reads, because they bring
         no byte of the body, is ended at the deadline by an _AnswerReader.
 
-        An answer whose body is in memory already is cut into blocks: requests reads the body of a redirect
-        (a 3xx with a Location) itself, before post() gets the answer. With an older urllib3 the body is read
+        An answer whose body is in memory already is cut into blocks. With an older urllib3 the body is read
         as requests does it: there a block is waited for until it is full.
 
         :raises _TimeIsOver: If the deadline has passed inside a block.
@@ -1303,9 +1327,9 @@ class TelegramRequests:
         """
         Returns the proxies of `proxy` or, without it, of the proxy file, if the proxy answers.
 
-        For an api_host of this machine (see _is_local) the default proxy file is left out: only `proxy`
-        and a `proxy_file` that is a file give a proxy then. The constructor and every later post() ask
-        here, so the proxy of the default file does not come back with a re-check.
+        When the requests go to this machine (tg_host, see _is_local) the default proxy file is left out:
+        only `proxy` and a `proxy_file` that is a file give a proxy then. The constructor and every later
+        post() ask here, so the proxy of the default file does not come back with a re-check.
         """
         if isinstance(proxy, Proxy):
             return proxy.configs
@@ -1317,7 +1341,7 @@ class TelegramRequests:
         Tells whether an address of a Bot API server is one of this machine: its host is localhost,
         an address of 127.0.0.0/8 or ::1.
 
-        :param api_host: The address as it was given, or None.
+        :param api_host: The address: the one the requests of the object go to, or None.
         :return: True for such an address. False for any other value, also for one that is not a url.
         """
         try:

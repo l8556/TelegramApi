@@ -154,13 +154,17 @@ class Sent:
 
 def check_transport(sent: Sent) -> None:
     """
-    The contract of post() with requests.post: no files=, no redirects, stream=True, and the body in a _Body
+    The contract of post() with requests.post: no files=, no redirects, stream=True, the response hook that
+    takes the Location header from the answer, and the body in a _Body
     rewound to its start and sent with Content-Length: multipart when there are files, urlencoded otherwise.
     A request without fields and files has no body and no headers.
     """
     assert 'files' not in sent.kwargs, 'files= is passed to requests.post: the upload is one sendall again'
     assert sent.kwargs.get('allow_redirects') is False, 'requests.post may follow a redirect of the Bot API url'
     assert sent.kwargs.get('stream') is True, 'requests.post reads the body of the answer before post() sees the status'
+    assert sent.kwargs.get('hooks') == {'response': TelegramRequests._drop_location}, (
+        'requests reads the body of a redirect itself: the Location header is not taken from the answer'
+    )
 
     if sent.data is None:
         assert sent.headers is None
@@ -564,7 +568,7 @@ def test_default_timeout_is_passed_to_requests_post(make_requests, fake_post):
     assert kwargs['proxies'] == {}
     assert kwargs['allow_redirects'] is False
     assert kwargs['stream'] is True
-    assert sorted(kwargs) == ['allow_redirects', 'data', 'headers', 'proxies', 'stream', 'timeout']
+    assert sorted(kwargs) == ['allow_redirects', 'data', 'headers', 'hooks', 'proxies', 'stream', 'timeout']
 
 
 @pytest.mark.parametrize('timeout', [(5, 7), (2.5, 60), 12, (None, 20), (3, None)])
@@ -1693,7 +1697,8 @@ def test_redirect_with_unusable_location_returns_false_after_one_request(
 ):
     """
     requests prepares the next request of a redirect even with allow_redirects=False (Response.next) and raises
-    ValueError on a Location it cannot parse. post() does not retry a ValueError, so the 3xx is sent once.
+    ValueError on a Location it cannot parse. It does not see the Location: post() takes the header from
+    the answer first. So the answer is a 3xx like any other one, and it is sent once.
     """
     server = local_server((302, '<html>Moved</html>', {'Location': location}), (200, '{"ok": true, "result": {}}'))
     tg = make_requests(timeout=(5, 5), max_request_attempts=3)
@@ -1703,7 +1708,8 @@ def test_redirect_with_unusable_location_returns_false_after_one_request(
 
     lines = output_lines(capsys)
     assert len(server.received) == 1, lines
-    assert len(lines) == 1 and lines[0].startswith("|WARNING| Unable to send 'sendMessage': "), lines
+    assert lines == ["|WARNING| Telegram rejected 'sendMessage': HTTP 302: <html>Moved</html>"]
+    assert tg.last_error == 'HTTP 302: <html>Moved</html>'
 
 
 @pytest.mark.parametrize('status', [b'302 Found', b'307 Temporary Redirect'])
@@ -1711,10 +1717,11 @@ def test_redirect_whose_compressed_body_breaks_off_returns_false_after_one_reque
         make_requests, real_network, raw_server, capsys, status
 ):
     """
-    Real requests and urllib3: requests reads the body of a redirect itself, even with allow_redirects=False.
-    Here the connection closes inside the compressed page. requests then reads the rest once more without
-    decoding it, which urllib3 refuses with a RuntimeError: not an error of the network, and still it must
-    not leave post(). An answer has come, so the request is not sent again.
+    Real requests and urllib3: the connection closes inside the compressed page of a redirect. requests
+    would read the body of a redirect itself, even with allow_redirects=False, and then the rest once more
+    without decoding it, which urllib3 refuses with a RuntimeError. The Location header is taken from
+    the answer first, so post() reads the body like the one of any other answer: nothing is raised,
+    the answer is a 3xx whose body broke off, and the request is not sent again.
     """
     page = gzip.compress(b'<html>' + b'<p>Sign in to the network</p>' * 500 + b'</html>')
     head = (
@@ -1729,14 +1736,19 @@ def test_redirect_whose_compressed_body_breaks_off_returns_false_after_one_reque
 
     lines = output_lines(capsys)
     assert sent_fields(server) == [MESSAGE], lines
-    assert len(lines) == 1 and lines[0].startswith("|WARNING| Unable to send 'sendMessage': RuntimeError: "), lines
+    rejected = "|WARNING| Telegram rejected 'sendMessage': HTTP %s: the body of the answer was not read (" % (
+        status[:3].decode('ascii')
+    )
+    assert len(lines) == 1 and lines[0].startswith(rejected), lines
+    assert 'RuntimeError' not in lines[0] and 'time limit' not in lines[0]
     assert tg.last_error == lines[0].partition("'sendMessage': ")[2]
 
 
 def test_runtime_error_from_requests_post_returns_false_after_one_call(make_requests, fake_post, clock, capsys):
     """
-    The error that requests.post raises for a redirect whose compressed body breaks off. Its text is printed
-    like the one of any other error: without secrets.
+    The error that requests.post raised for a redirect whose compressed body broke off, before the Location
+    header was taken from the answers. A RuntimeError still must not leave post(), wherever it comes from.
+    Its text is printed like the one of any other error: without secrets.
     """
     refused = 'Calling read(decode_content=False) is not supported after read(decode_content=True) was called.'
     post = fake_post(RuntimeError(f"{refused} /bot{TOKEN}/sendMessage"), response(200))
@@ -5363,7 +5375,7 @@ def test_interrupt_while_the_socket_of_the_answer_is_read_reaches_the_caller(mak
 
 def test_body_that_requests_has_read_already_is_not_read_from_the_socket(make_requests, fake_post, capsys):
     """
-    requests reads the body of a redirect itself, before post() gets the answer: the socket has nothing left.
+    An answer whose body is in memory already is read from there: the socket has nothing left.
     """
     answer = response(302, text='<html>Moved</html>', headers={'Location': '/moved'})
     answer.raw = RawAnswer([AssertionError('the socket was read')])
@@ -5863,6 +5875,36 @@ def test_real_body_that_stops_arriving_is_left_after_the_read_timeout(
     assert answer_gate.waits == [True] * requests_made
 
 
+def test_real_body_of_a_redirect_that_stops_arriving_is_rejected_after_one_request(
+        make_requests, real_network, raw_server, answer_gate, capsys
+):
+    """
+    Real requests and urllib3: a 302 with a Location header, the start of its page comes, then nothing.
+    requests would read the body of a redirect itself, and its read timeout would look like a request
+    that got no answer: the request would be sent again. The header is taken from the answer first,
+    so the status is known when the body stops: the request is rejected with it and is not sent again.
+
+    The client is held back until the start of the answer has been sent (see answer_gate).
+    """
+    head = b'HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Type: text/html\r\nContent-Length: 1000\r\n\r\n'
+
+    def _ok(connection):
+        connection.sendall(OK_ANSWER)
+        answer_gate.sent()
+
+    server = raw_server(stalled(head + b'<html><p>', sent=answer_gate.sent), _ok)
+    tg = make_requests(timeout=(5, 0.2), max_request_attempts=3)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    not_read = 'HTTP 302: the body of the answer was not read (ReadTimeoutError)'
+    assert sent_fields(server) == [MESSAGE]
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': {not_read}"]
+    assert tg.last_error == not_read
+    assert answer_gate.waits == [True]
+
+
 def test_real_socket_of_the_answer_gets_the_time_left_as_its_timeout(
         make_requests, real_network, raw_server, clock, capsys
 ):
@@ -5957,6 +5999,53 @@ def test_real_block_of_the_answer_that_never_comes_is_stopped_by_max_send_time(
     assert sent_fields(server) == [MESSAGE]
     assert len(sent) < MAX_PIECES, 'the answer was read for as long as the server went on sending'
     assert output_lines(capsys) == lines
+
+
+def test_real_body_of_a_redirect_that_comes_byte_by_byte_is_stopped_by_max_send_time(
+        make_requests, real_network, raw_server, clock, capsys
+):
+    """
+    Real requests and urllib3: a 302 with a Location header whose page comes byte by byte, every byte in time
+    for the read timeout. requests would read the body of a redirect itself, to its end and before post() gets
+    the answer, whatever allow_redirects and stream say. The header is taken from the answer first, so post()
+    reads the body, and max_send_time (40 s here) stops the reading. The server is stopped by the closed
+    connection long before it gives up by itself.
+    """
+    sent = []
+    head = b'HTTP/1.1 302 Found\r\nLocation: /login\r\nContent-Type: text/html\r\nContent-Length: 100000\r\n\r\n'
+    server = raw_server(endless(head, b'x', clock, sent))
+    tg = make_requests(timeout=(5, 5), max_send_time=40)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    server.close()  # waits for the server thread
+    assert sent_fields(server) == [MESSAGE]
+    assert len(sent) < MAX_PIECES, 'the body of the redirect was read for as long as the server went on sending'
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': HTTP 302: {NOT_READ_IN_TIME}"]
+    assert tg.last_error == f"HTTP 302: {NOT_READ_IN_TIME}"
+
+
+@pytest.mark.parametrize('name', ['Location', 'location', 'LOCATION'])
+def test_response_hook_takes_the_location_header_from_the_answer(name):
+    """
+    Without the header the answer is no redirect for requests, which then leaves its body alone.
+    """
+    answer = response(302, text='<html>Moved</html>', headers={name: '/moved', 'Server': 'nginx'})
+    assert answer.is_redirect
+
+    assert TelegramRequests._drop_location(answer, timeout=(5, 5), stream=True, proxies={}) is None
+
+    assert 'Location' not in answer.headers and answer.headers['Server'] == 'nginx'
+    assert not answer.is_redirect
+
+
+@pytest.mark.parametrize('answer', [None, object(), SimpleNamespace(headers=None)], ids=['None', 'object', 'no-headers'])
+def test_response_hook_never_raises(answer):
+    """
+    An error of a hook would leave requests.post, and so post().
+    """
+    assert TelegramRequests._drop_location(answer) is None
 
 
 UNAUTHORIZED = b'{"ok":false,"description":"Unauthorized"}'

@@ -81,6 +81,8 @@ class Document(Send):
             Default is None: the max_request_attempts of the TelegramRequests instance.
         :return: True if the document was delivered. False otherwise: last_error of the TelegramRequests
             keeps the reason.
+        :raises ValueError: If max_request_attempts is given and is not a whole number: post() checks it like
+            the one of the constructor of TelegramRequests, when the document is sent.
         """
         errors = []
         content = self._text(text).encode('utf-8', 'backslashreplace')

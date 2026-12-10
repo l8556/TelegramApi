@@ -19,6 +19,7 @@ from telegram import Config, Proxy, ProxyFile, Telegram, set_log_handler
 
 request_module = importlib.import_module('telegram.Send.tools.telegram_request')
 media_group_module = importlib.import_module('telegram.Send.MediaGroup')
+document_module = importlib.import_module('telegram.Send.Document')
 
 README = (Path(__file__).resolve().parent.parent / 'README.md').read_text(encoding='utf-8')
 # The README as one line: a sentence is found wherever its lines are broken
@@ -403,11 +404,16 @@ def test_docstring_of_send_media_group_lists_the_media_types_of_the_bot_api():
         'the one of the constructor of TelegramRequests, when the first chunk is sent.'
     ),
     (
+        document_module.Document.send_text,
+        ':raises ValueError: If max_request_attempts is given and is not a whole number: post() checks it like '
+        'the one of the constructor of TelegramRequests, when the document is sent.'
+    ),
+    (
         request_module.TelegramRequests.post,
         ':raises ValueError: If max_request_attempts is given and is not a whole number: it is checked like '
         'the one of the constructor, after the token and the chat id and before the request is prepared.'
     ),
-], ids=['Telegram.send_media_group', 'MediaGroup.send', 'TelegramRequests.post'])
+], ids=['Telegram.send_media_group', 'MediaGroup.send', 'Document.send_text', 'TelegramRequests.post'])
 def test_docstring_tells_that_max_request_attempts_of_a_call_raises_value_error(method, sentence):
     """
     The attempts of one call are checked like the ones of the constructor, and a wrong value is raised,
@@ -416,6 +422,19 @@ def test_docstring_tells_that_max_request_attempts_of_a_call_raises_value_error(
     text = ' '.join(method.__doc__.split())
 
     assert sentence in text
+
+
+@pytest.mark.parametrize('attempts', ['twice', '', 2.5, [3]], ids=['text', 'empty', 'fraction', 'list'])
+def test_max_request_attempts_of_send_text_raises_value_error_as_its_docstring_tells(monkeypatch, attempts):
+    requests_made = []
+    monkeypatch.setattr(request_module.requests, 'post', lambda *args, **kwargs: requests_made.append(args))
+    document = document_module.Document(request_module.TelegramRequests(token=TOKEN, chat_id=CHAT_ID))
+
+    with pytest.raises(ValueError) as error:
+        document.send_text('the full caption', max_request_attempts=attempts)
+
+    assert str(error.value) == f"max_request_attempts must be a whole number, got {attempts!r}"
+    assert requests_made == []
 
 
 @pytest.mark.parametrize('attempts', ['twice', '', 2.5, [3]], ids=['text', 'empty', 'fraction', 'list'])
