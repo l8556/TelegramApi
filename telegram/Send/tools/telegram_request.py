@@ -514,6 +514,8 @@ class TelegramRequests:
             Default is the instance value.
         :return: True if Telegram accepted the request. False otherwise: one line says why, and last_error
             keeps the reason. Without the token or the chat id nothing is sent.
+        :raises ValueError: If max_request_attempts is given and is not a whole number: it is checked like
+            the one of the constructor, after the token and the chat id and before the request is prepared.
         """
         target = self._describe(mode, files)
         missing = [

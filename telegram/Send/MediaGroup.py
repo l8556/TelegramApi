@@ -55,11 +55,16 @@ class MediaGroup(Send):
         """
         Sends a media group.
 
-        Every path is checked before the first request. A directory is compressed, and so is a file larger
-        than Config.MAX_DOCUMENT_SIZE: the archives are written into a private directory inside tmp_dir
-        (inside the system temp dir if tmp_dir cannot be used), which is removed after the send. A path that
-        cannot be sent (no such file, an empty file, a file that cannot be opened or compressed) is skipped:
-        one line names it, the other files are sent and nothing is raised.
+        Every path is checked before the first request. With the media type 'document' a directory is
+        compressed, and so is a file larger than Config.MAX_DOCUMENT_SIZE: the archives are written into
+        a private directory inside tmp_dir (inside the system temp dir if tmp_dir cannot be used), which is
+        removed after the send. With the media type 'photo', 'video' or 'audio' no archive is made, because
+        an archive is none of them: such a path is skipped. A path that cannot be sent (no such file, an empty
+        file, a file that cannot be opened or compressed) is skipped: one line names it, the other files are
+        sent and nothing is raised.
+
+        A file is uploaded under its own name. A character of the name that UTF-8 cannot encode (on Linux:
+        a byte of the name that is not UTF-8) is written as a backslash escape.
 
         Files are sent in chunks: a chunk has at most Config.MAX_MEDIA_GROUP_LENGTH files, and its files take
         at most Config.MAX_MEDIA_GROUP_SIZE bytes together (a bigger file is sent alone). Every chunk is sent
@@ -83,11 +88,15 @@ class MediaGroup(Send):
             Any other value is refused before a file is opened: one line says so and nothing is sent.
         :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML').
             Default is None: Config.DEFAULT_PARSE_MOD. An empty string or False means plain text.
+            A value that cannot be written into the JSON of the request with the caption (bytes, a set)
+            is refused like a wrong media type: one line says so and nothing is sent.
         :param max_request_attempts: Maximum number of attempts to send each chunk.
             Default is None: the max_request_attempts of the TelegramRequests instance.
         :return: True if every chunk was sent, no file was skipped and the full caption, when there was one
             to send, was delivered. Without paths: True if the message was delivered. False otherwise:
             last_error of the TelegramRequests keeps the reasons, joined with '; '.
+        :raises ValueError: If max_request_attempts is given and is not a whole number: post() checks it like
+            the one of the constructor of TelegramRequests, when the first chunk is sent.
         """
         # A value that is not true means no paths, as before: an empty str is not a path
         paths = self._paths(document_paths or None)
@@ -105,15 +114,22 @@ class MediaGroup(Send):
             TelegramRequests._log(f"|WARNING| {reason}")
             return self._finish([reason])
 
+        cut = len(caption) > self._get_caption_limit()
+        # A caption that had to be cut is plain text: the cut can split an entity of its markup
+        mode = None if cut else self._get_parse_mode(parse_mode)
+
+        if caption and not self._is_json(mode):
+            # The parse mode goes into the JSON of the media items with the caption
+            reason = f"Media group was not sent: the parse mode must be a str, not {self._shorten(repr(mode))}"
+            TelegramRequests._log(f"|WARNING| {reason}")
+            return self._finish([reason])
+
         with self._temp_dir() as temp_dir:
-            files = self._get_files(paths, temp_dir, errors)
+            files = self._get_files(paths, temp_dir, errors, media_type)
 
             if not files:
                 return self._send_no_files(caption, parse_mode, errors)
 
-            cut = len(caption) > self._get_caption_limit()
-            # A caption that had to be cut is plain text: the cut can split an entity of its markup
-            mode = None if cut else self._get_parse_mode(parse_mode)
             short_caption = self._cut(caption)
             in_group = cut and media_type == 'document'
 
@@ -174,7 +190,7 @@ class MediaGroup(Send):
 
         return self._finish(errors)
 
-    def _get_files(self, paths: list, temp_dir: TempDir, errors: list) -> list:
+    def _get_files(self, paths: list, temp_dir: TempDir, errors: list, media_type: str = 'document') -> list:
         """
         Prepares and checks every path before the first request. A path that cannot be sent is skipped
         with one line (see Document.prepare_file and Document.check_file).
@@ -182,17 +198,45 @@ class MediaGroup(Send):
         :param paths: The paths that the caller gave.
         :param temp_dir: The private temp directory of the send: the archives are written into it.
         :param errors: The list that gets the reason of every skipped path.
+        :param media_type: The type of media. Only a group of the type 'document' can have an archive:
+            for any other type a path that would be compressed is skipped (see _get_archive_error).
         :return: The files to send, in the order of the paths.
         """
         files = []
 
         for source in paths:
+            reason = None if media_type == 'document' else self._get_archive_error(source, media_type)
+
+            if reason is not None:
+                self._skip_file(source, reason, errors)
+                continue
+
             path = self.document.prepare_file(source, temp_dir, errors)
 
             if path is not None and self.document.check_file(path, errors, source):
                 files.append(_GroupFile(self._get_name(path), self._get_size(path), path, source))
 
         return files
+
+    def _get_archive_error(self, source, media_type: str) -> Optional[str]:
+        """
+        Returns the reason why a path cannot be sent in a group of photos, videos or audios: it is a directory
+        or a file larger than Config.MAX_DOCUMENT_SIZE, which Document.prepare compresses, and an archive
+        is none of them: Telegram refuses the group that has one. None for any other path.
+
+        :param source: The path that the caller gave.
+        :param media_type: The type of media of the group.
+        """
+        try:
+            path = os.fsdecode(source)
+        except (TypeError, ValueError):  # Not a path: prepare_file skips it with its own line
+            return None
+
+        if not self.document._needs_archive(path):
+            return None
+
+        kind = 'it is a directory' if os.path.isdir(path) else 'the file is larger than Config.MAX_DOCUMENT_SIZE'
+        return f"{kind}: its archive cannot be sent in a media group of the type '{media_type}'"
 
     def _get_data(
             self,
@@ -304,6 +348,19 @@ class MediaGroup(Send):
         return getattr(self.requests, 'last_error', None) or 'the request failed'
 
     @staticmethod
+    def _is_json(value) -> bool:
+        """
+        Tells whether json.dumps can write the value. It cannot write bytes, a set or an object
+        of a class of the caller.
+        """
+        try:
+            dumps(value)
+        except (TypeError, ValueError):
+            return False
+
+        return True
+
+    @staticmethod
     def _encode(text: str) -> bytes:
         """
         Returns a text as the content of a document: UTF-8, and a character that UTF-8 cannot represent
@@ -314,10 +371,11 @@ class MediaGroup(Send):
     @staticmethod
     def _get_name(path: str) -> str:
         """
-        Returns the name a file is uploaded with: the name of the file itself.
+        Returns the name a file is uploaded with: the name of the file itself, with a backslash escape
+        for what UTF-8 cannot encode (see Send._escape_name).
         """
         # abspath drops what is not a part of the name: a '/.' at the end of the path
-        return os.path.basename(os.path.abspath(path)) or 'file'
+        return Send._escape_name(os.path.basename(os.path.abspath(path)) or 'file')
 
     @staticmethod
     def _get_size(path: str) -> int:

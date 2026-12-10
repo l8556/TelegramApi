@@ -89,9 +89,9 @@ class Send(ABC):
     Abstract base class of the senders. Subclasses must implement the send method.
 
     It also holds what the senders share: the parse mode of a text, the repeat of a request as plain text,
-    the conversion of the arguments, the line about a file that is not sent, the private temp directory and
-    the result of a send that fails for a reason of its own. A sender keeps its TelegramRequests in
-    `requests`; `tmp_dir`, if it has one, is where its private temp directory is made.
+    the conversion of the arguments, the name a file is uploaded with, the line about a file that is not sent,
+    the private temp directory and the result of a send that fails for a reason of its own. A sender keeps
+    its TelegramRequests in `requests`; `tmp_dir`, if it has one, is where its private temp directory is made.
     """
     _DEFAULT_PARSE_MOD: Optional[str] = None  # Set to use this parse mode instead of Config.DEFAULT_PARSE_MOD
     # The description of the 400 that the Bot API gives to a text whose entities it cannot parse:
@@ -215,6 +215,17 @@ class Send(ABC):
             return os.fsdecode(path)
         except (TypeError, ValueError):
             return repr(path)
+
+    @staticmethod
+    def _escape_name(name: str) -> str:
+        """
+        Returns the name of a file as it can be written into a request. A character that UTF-8 cannot encode
+        becomes a backslash escape: a lone surrogate, which is how a byte that is not UTF-8 in a file name
+        is read on Linux. A request cannot be built with such a name. Any other name is returned unchanged.
+
+        :param name: The name of the file, without its directory.
+        """
+        return name.encode('utf-8', 'backslashreplace').decode('utf-8')
 
     def _temp_dir(self) -> TempDir:
         """

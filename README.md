@@ -155,17 +155,25 @@ A path is a `str`, `bytes` or `os.PathLike`.
   50 MB. The archive is written into a private directory inside `tmp_dir`,
   which is removed after the send. An archive that is still larger
   than 50 MB is sent anyway: a local Bot API server takes more.
+- `send_media_group` makes an archive only for the media type
+  `'document'`: an archive is no photo, video or audio.
+  With the other media types a directory and a file larger than 50 MB
+  are skipped like a path that cannot be sent.
 - A path that cannot be sent (no such file, an empty file, a file
   that cannot be opened or compressed) is skipped with one line:
   `|WARNING| File skipped: <path>: <reason>`.
   `send_document` then makes no request and returns `False`.
   `send_media_group` sends the other files and returns `False`.
+- A file is uploaded under its own name. A byte of the name
+  that is not UTF-8 (Linux allows such names) is written
+  as a backslash escape: `report\udcff.csv` for the byte `FF`.
 - Files are uploaded from disk block by block:
   a big file is not loaded into memory.
 
 `send_media_group` takes the media types `'photo'`, `'video'`, `'audio'`
 and `'document'` (the default). Any other value is refused with one line
-before a file is opened.
+before a file is opened. So is a `parse_mode` of its caption
+that cannot be written as JSON, for example `bytes`.
 The files are sent in chunks, one request for each:
 a chunk has at most 10 files and at most 45 MB,
 and a file bigger than that is sent alone.
@@ -325,6 +333,9 @@ when `Telegram` is created. So does a negative `interval`, a `timeout` or
 or `unconfirmed_retries` that is not a whole number.
 `max_request_attempts` below 1 means 1,
 `unconfirmed_retries` below 0 means 0.
+The `max_request_attempts` that `send_media_group` takes for its own
+requests is checked in the same way: a value that is not a whole number
+raises `ValueError` out of that call.
 
 On Windows, Ctrl+C during a request takes effect only when
 the current socket wait ends: at most the timeout later,

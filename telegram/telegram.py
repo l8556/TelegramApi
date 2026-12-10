@@ -115,7 +115,8 @@ class Telegram:
 
         A directory is sent as a zip archive, and so is a file larger than Config.MAX_DOCUMENT_SIZE.
         A path that cannot be sent (no such file, a file that cannot be opened, an empty file) is skipped:
-        one line names it, no request is made and the result is False.
+        one line names it, no request is made and the result is False. The document is uploaded under the name
+        of its file, with a backslash escape for what UTF-8 cannot encode in it.
 
         :param document_path: Path to the document to send: str, bytes or os.PathLike.
         :param caption: Caption for the document. Default is an empty string. None means no caption,
@@ -142,9 +143,11 @@ class Telegram:
 
         The files are sent in chunks of at most Config.MAX_MEDIA_GROUP_LENGTH files and
         Config.MAX_MEDIA_GROUP_SIZE bytes, one request for a chunk; a chunk that fails is skipped and the next
-        one is sent. A directory is sent as a zip archive, and so is a file larger than
-        Config.MAX_DOCUMENT_SIZE. A path that cannot be sent (no such file, a file that cannot be opened,
-        an empty file) is skipped: one line names it, the other files are sent and the result is False.
+        one is sent. With the media type 'document' a directory is sent as a zip archive, and so is a file
+        larger than Config.MAX_DOCUMENT_SIZE. With any other media type no archive is made: such a path
+        is skipped. A path that cannot be sent (no such file, a file that cannot be opened, an empty file)
+        is skipped: one line names it, the other files are sent and the result is False. A file is uploaded
+        under its own name, with a backslash escape for what UTF-8 cannot encode in it.
 
         :param document_paths: Paths to the media files to send: a list or any other iterable of str, bytes or
             os.PathLike. One path is one file. Without paths, and when no file can be sent, the message
@@ -159,11 +162,14 @@ class Telegram:
         :param parse_mode: The parse mode for the caption (e.g., 'Markdown', 'HTML').
             Default is None: Config.DEFAULT_PARSE_MOD, which is 'Markdown'.
             An empty string or False means plain text. A caption that Telegram cannot parse in its parse mode
-            is sent once more as plain text.
+            is sent once more as plain text. With a value that cannot be written into the JSON of the request
+            (bytes, a set) one line says so, nothing is sent and the result is False.
         :param max_request_attempts: Maximum number of attempts to send each chunk of the media group.
             Default is None: the max_request_attempts given to the constructor.
         :return: True if every file was delivered, and the full caption when there was one to send.
             Without paths: True if the message was delivered. False otherwise: see last_error.
+        :raises ValueError: If max_request_attempts is given and is not a whole number: it is checked like
+            the one of the constructor, when the first chunk is sent.
         """
         return MediaGroup(self.requests, self.tmp_dir).send(
             document_paths=document_paths,

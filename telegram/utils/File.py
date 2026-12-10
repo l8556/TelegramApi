@@ -20,6 +20,10 @@ class File:
         Compresses a file or a directory into a zip archive. A path that does not exist is reported
         with one line and nothing is written.
 
+        Every file of a directory is packed, except the files named '.DS_Store' and the archive itself
+        when it is written inside the directory. A file of the directory that only has the name of
+        the archive is packed like the others.
+
         :param path: Path to the file or the directory to compress.
         :param archive_path: Path to the archive file. Its directory is created if it does not exist.
             Default is None: <name>.zip next to the file, or inside the directory that is compressed.
@@ -43,21 +47,34 @@ class File:
         with ZipFile(_archive_path, 'w') as _zip:
             if os.path.isdir(path):
                 log(f'|INFO| Compressing dir: {path}', style='green')
-                exceptions = File.EXCEPTIONS + [f"{os.path.basename(_archive_path)}"]
+                # Only the archive itself is left out, when it is inside the directory:
+                # another file with its name is a file of the directory
+                archive = File._get_real_path(_archive_path)
 
                 for file in File.get_paths(path):
-                    if os.path.basename(file) not in exceptions:
+                    if os.path.basename(file) not in File.EXCEPTIONS and File._get_real_path(file) != archive:
                         _zip.write(file, os.path.relpath(file, path), compress_type=compress_type)
 
                 if delete:
                     for obj in os.listdir(path):
-                        if obj != os.path.basename(_archive_path):
+                        if File._get_real_path(join(path, obj)) != archive:
                             File._delete_object(join(path, obj))
 
             else:
                 log(f'|INFO| Compressing file: {path}', style='green')
                 _zip.write(path, os.path.basename(Str.delete_last_slash(path)), compress_type=compress_type)
                 File.delete(path) if delete else ...
+
+    @staticmethod
+    def _get_real_path(path: str) -> str:
+        """
+        Returns the path in the form that every way to write it gives: absolute, with its links followed,
+        and in lower case where the case of a name does not matter (Windows). Two paths of one file
+        are equal in this form.
+
+        :param path: Path to the file or directory.
+        """
+        return os.path.normcase(os.path.realpath(path))
 
     @staticmethod
     def delete(path: "str | tuple | list", stdout: bool = False, stderr: bool = False) -> None:

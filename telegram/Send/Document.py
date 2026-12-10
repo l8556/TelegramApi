@@ -33,6 +33,9 @@ class Document(Send):
         A path that cannot be sent (no such file, a file that cannot be opened or compressed, an empty file)
         is skipped: one line names it, no request is made and nothing is raised.
 
+        The document is uploaded under the name of its file. A character of the name that UTF-8 cannot encode
+        (on Linux: a byte of the name that is not UTF-8) is written as a backslash escape.
+
         A caption longer than Config.MAX_CAPTCHA_LENGTH is cut to it and one line tells how many characters
         were dropped. A cut caption is sent as plain text: the cut can split an entity of its markup.
         A caption that Telegram cannot parse in its parse mode is sent once more as plain text.
@@ -55,7 +58,7 @@ class Document(Send):
                 return self._finish(errors)
 
             with document:
-                return self._send(document, caption, parse_mode)
+                return self._send(self._with_name(document), caption, parse_mode)
 
     def send_text(
             self,
@@ -201,6 +204,24 @@ class Document(Send):
                 reason = self._get_error_text(e)
 
         return self._skip_file(path if name is None else name, reason, errors)
+
+    @classmethod
+    def _with_name(cls, document: BinaryIO):
+        """
+        Returns an opened document as post() takes it: the file itself, which is uploaded under its own name.
+        A file whose name UTF-8 cannot encode is given with the name to upload it under (see _escape_name),
+        as (name, file): the request cannot be built with its own name.
+
+        :param document: The file, as open_file() returned it.
+        """
+        name = getattr(document, 'name', None)
+
+        if not isinstance(name, str):
+            return document
+
+        name = os.path.basename(name)
+        escaped = cls._escape_name(name)
+        return document if escaped == name else (escaped, document)
 
     @classmethod
     def _get_file_error(cls, path) -> Optional[str]:

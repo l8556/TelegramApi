@@ -935,3 +935,80 @@ def test_compress_dir_with_delete_takes_a_star_in_a_name_as_a_part_of_the_name(t
 
     assert sorted(deletions) == [str(src / 'a.txt'), str(src / 'sub')]
     assert zip_names(src / 'logs.zip') == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt']
+
+
+# ---------------------------------------------------------------- File.compress: files named like the archive
+
+def test_compress_dir_packs_its_files_named_like_an_archive_that_is_outside_it(tmp_path):
+    """
+    Only the archive itself is left out. Every file with the name of the archive was left out, at any depth:
+    a directory 'logs' whose archive is written elsewhere lost the files 'logs.zip' that a run had put into it.
+    """
+    src = make_tree(tmp_path / 'logs')
+    make_file(src / 'logs.zip', 'an archive of the run')
+    make_file(src / 'sub' / 'logs.zip', 'a deeper one')
+    archive = tmp_path / 'out' / 'logs.zip'
+
+    File.compress(str(src), str(archive))
+
+    assert zip_names(archive) == ['a.txt', 'logs.zip', 'sub/b.txt', 'sub/deep/c.txt', 'sub/logs.zip']
+    with zipfile.ZipFile(str(archive)) as zf:
+        assert zf.read('logs.zip') == b'an archive of the run'
+        assert zf.read('sub/logs.zip') == b'a deeper one'
+
+
+def test_compress_dir_packs_a_deeper_file_named_like_the_archive_that_is_inside_it(tmp_path):
+    src = make_tree(tmp_path / 'logs')
+    make_file(src / 'sub' / 'logs.zip', 'an archive of the run')
+
+    File.compress(str(src))
+
+    assert zip_names(src / 'logs.zip') == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt', 'sub/logs.zip']
+    with zipfile.ZipFile(str(src / 'logs.zip')) as zf:
+        assert zf.read('sub/logs.zip') == b'an archive of the run'
+
+
+@pytest.mark.parametrize('relative', ['dir', 'archive'])
+def test_compress_dir_does_not_pack_the_archive_inside_it_that_is_given_by_another_form_of_its_path(
+        tmp_path, monkeypatch, relative
+):
+    """
+    The archive is told from the files of the directory by where it is, not by how its path is written:
+    one of the two paths is relative here, the other one absolute.
+    """
+    monkeypatch.chdir(tmp_path)
+    src = make_tree(tmp_path / 'logs')
+    archive = src / 'sub' / 'out.zip'
+
+    if relative == 'dir':
+        File.compress('logs', str(archive))
+    else:
+        File.compress(str(src), os.path.join('logs', 'sub', 'deep', os.pardir, 'out.zip'))
+
+    assert zip_names(archive) == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt']
+
+
+def test_compress_dir_with_delete_and_outside_archive_deletes_its_file_named_like_the_archive(tmp_path, deletions):
+    """
+    The file is packed like the other files of the directory, so it is deleted like them.
+    """
+    src = make_tree(tmp_path / 'logs')
+    make_file(src / 'custom.zip', 'an archive of the run')
+    archive = tmp_path / 'custom.zip'
+
+    File.compress(str(src), str(archive), delete=True)
+
+    assert sorted(deletions) == [str(src / 'a.txt'), str(src / 'custom.zip'), str(src / 'sub')]
+    assert zip_names(archive) == ['a.txt', 'custom.zip', 'sub/b.txt', 'sub/deep/c.txt']
+
+
+def test_compress_dir_with_delete_keeps_the_archive_inside_it_that_is_given_by_another_form_of_its_path(
+        tmp_path, monkeypatch, deletions
+):
+    monkeypatch.chdir(tmp_path)
+    src = make_tree(tmp_path / 'logs')
+
+    File.compress('logs', str(src / 'out.zip'), delete=True)
+
+    assert sorted(deletions) == [os.path.join('logs', 'a.txt'), os.path.join('logs', 'sub')]
+    assert zip_names(src / 'out.zip') == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt']

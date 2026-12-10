@@ -1020,6 +1020,43 @@ def test_media_group_takes_paths_of_any_kind(tmp_path, convert):
     assert fake.calls[0].names == {'file0': 'file_00.txt', 'file1': 'file_01.txt'}
 
 
+# A file name with a byte that is not UTF-8, as Linux reads it (os.listdir, os.fsdecode): with a lone surrogate
+ODD_NAME = u'sur\udc80 отчёт.csv'
+ESCAPED_ODD_NAME = u'sur\\udc80 отчёт.csv'
+
+
+def make_odd_file(directory):
+    """
+    Makes a file whose name UTF-8 cannot encode and returns its path. Linux and Windows take such a name;
+    where the file system refuses it, the test is skipped.
+    """
+    path = directory / ODD_NAME
+
+    try:
+        path.write_bytes(b'odd name')
+    except (OSError, ValueError):
+        pytest.skip('the file system does not take a file name that is not UTF-8')
+
+    return str(path)
+
+
+def test_media_group_uploads_a_file_whose_name_utf8_cannot_encode_under_an_escaped_name(tmp_path, log_calls):
+    """
+    A request cannot be built with such a name: the whole chunk was lost for the one file. What cannot be encoded
+    is written as a backslash escape; the rest of the name and the other names stay as they are.
+    """
+    paths = make_files(tmp_path, 2)
+    odd = make_odd_file(tmp_path)
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake, str(tmp_path)).send([paths[0], odd, paths[1]], 'report') is True
+
+    first, second = named(paths)
+    assert [group_files(call) for call in fake.calls] == [[first, (ESCAPED_ODD_NAME, b'odd name'), second]]
+    assert log_calls == []
+    assert fake.last_error is None
+
+
 @pytest.mark.parametrize('paths', [5, 2.5, True], ids=['int', 'float', 'bool'])
 def test_media_group_skips_what_is_neither_a_path_nor_an_iterable(tmp_path, log_calls, paths):
     fake = FakeRequests(True)
@@ -1081,6 +1118,106 @@ def test_media_group_shows_a_long_media_type_cut(tmp_path, log_calls):
 
     assert len(log_calls) == 1 and len(log_calls[0][0]) < 700
     assert log_calls[0][0].endswith("not 'pppppppppp" + 'p' * 489 + '...')
+
+
+class NotJson(object):
+    """
+    A value that json.dumps cannot write.
+    """
+
+    def __repr__(self):
+        return 'NotJson()'
+
+
+@pytest.mark.parametrize('parse_mode', [b'HTML', bytearray(b'HTML'), {'HTML'}, NotJson()],
+                         ids=['bytes', 'bytearray', 'set', 'object'])
+def test_media_group_refuses_a_parse_mode_that_json_cannot_write(tmp_path, monkeypatch, log_calls, capsys, parse_mode):
+    """
+    The parse mode of the caption is written into the JSON of the media items: bytes, a set or an object
+    raised TypeError out of the send. Such a value is refused like a wrong media type, before a file is opened
+    or compressed.
+    """
+    opened = track_open(monkeypatch, document_module)
+    monkeypatch.setattr(tempfile, 'mkdtemp', failing(AssertionError('a temp directory was made')))
+    monkeypatch.setattr(document_module.File, 'compress', failing(AssertionError('a file was compressed')))
+    directory, _ = make_dir(tmp_path)
+    paths = make_files(tmp_path, 2) + [str(directory), str(tmp_path / 'missing.txt')]
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake, str(tmp_path)).send(paths, 'report', parse_mode=parse_mode) is False
+
+    reason = 'Media group was not sent: the parse mode must be a str, not {!r}'.format(parse_mode)
+    assert fake.calls == [] and opened == []
+    assert log_calls == [('|WARNING| ' + reason, 'red')]
+    assert plain(capsys.readouterr().out) == '|WARNING| ' + reason + '\n'
+    assert fake.last_error == reason
+
+
+def test_media_group_refuses_a_default_parse_mode_that_json_cannot_write(tmp_path, monkeypatch, log_calls):
+    monkeypatch.setattr(Config, 'DEFAULT_PARSE_MOD', b'HTML')
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake).send(make_files(tmp_path, 1), 'report') is False
+
+    reason = "Media group was not sent: the parse mode must be a str, not b'HTML'"
+    assert fake.calls == []
+    assert log_calls == [('|WARNING| ' + reason, 'red')]
+    assert fake.last_error == reason
+
+
+def test_media_group_shows_a_long_parse_mode_cut(tmp_path, log_calls):
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake).send(make_files(tmp_path, 1), 'report', parse_mode=b'p' * 5000) is False
+
+    assert len(log_calls) == 1 and len(log_calls[0][0]) < 700
+    assert log_calls[0][0].endswith("not b'pppppppppp" + 'p' * 488 + '...')
+
+
+@pytest.mark.parametrize('caption', [None, '', 'c' * (Config.MAX_CAPTCHA_LENGTH + 1)], ids=['None', 'empty', 'cut'])
+def test_media_group_does_not_refuse_a_parse_mode_that_it_does_not_write(tmp_path, log_calls, caption):
+    """
+    Without a caption, and with one that was cut and is plain text, no media item has a parse mode:
+    the files are sent whatever the parse mode is.
+    """
+    paths = make_files(tmp_path, 2)
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake).send(paths, caption, parse_mode=b'HTML') is True
+
+    assert [call.mode for call in fake.calls] == ['sendMediaGroup']
+    assert group_files(fake.calls[0])[:2] == named(paths)
+    assert all('parse_mode' not in item for item in media_of(fake.calls[0]))
+    assert log_calls == []
+
+
+@pytest.mark.parametrize('parse_mode', [5, ['HTML'], True], ids=['int', 'list', 'True'])
+def test_media_group_sends_a_parse_mode_that_json_can_write_as_it_is(tmp_path, log_calls, parse_mode):
+    """
+    Only a value that cannot be written is refused here: what a wrong value means is for Telegram to say.
+    """
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake).send(make_files(tmp_path, 1), 'report', parse_mode=parse_mode) is True
+
+    assert media_of(fake.calls[0]) == [
+        {'type': 'document', 'media': 'attach://file0', 'caption': 'report', 'parse_mode': parse_mode}
+    ]
+    assert log_calls == []
+
+
+def test_media_group_without_files_sends_the_message_whatever_the_parse_mode_is(log_calls):
+    """
+    The message is no JSON: its parse mode goes to Telegram as the caller gave it.
+    """
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake).send([], caption='nightly', parse_mode=b'HTML') is True
+
+    assert [(call.mode, call.data) for call in fake.calls] == [
+        ('sendMessage', {'chat_id': CHAT_ID, 'text': 'No files to send. nightly', 'parse_mode': b'HTML'})
+    ]
+    assert log_calls == []
 
 
 # MediaGroup: a file that cannot be sent is skipped
@@ -1382,6 +1519,26 @@ def test_media_group_compresses_a_directory_into_a_private_directory_and_removes
     assert sorted(os.listdir(str(directory))) == ['a.txt', 'nested']
 
 
+def test_media_group_packs_the_files_of_a_directory_that_are_named_like_its_archive(tmp_path):
+    """
+    A 'reports.zip' inside the directory 'reports' is a file of the caller, at any depth: the archive of
+    the directory is written elsewhere. Such files were left out of the archive, and the result was True.
+    """
+    (tmp_path / 'files').mkdir()
+    directory, contents = make_dir(tmp_path / 'files')
+    (directory / 'reports.zip').write_bytes(b'an archive of the run')
+    (directory / 'nested' / 'reports.zip').write_bytes(b'a deeper one')
+    contents.update({'reports.zip': b'an archive of the run', 'nested/reports.zip': b'a deeper one'})
+    tmp_dir = tmp_path / 'tmp'
+    tmp_dir.mkdir()
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake, str(tmp_dir)).send([str(directory)]) is True
+
+    assert [(name, unzip(content)) for name, content in group_files(fake.calls[0])] == [('reports.zip', contents)]
+    assert os.listdir(str(tmp_dir)) == []
+
+
 def test_media_group_compresses_a_file_over_the_document_size_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(Config, 'MAX_DOCUMENT_SIZE', 10)
     big = tmp_path / 'big.log'
@@ -1464,6 +1621,125 @@ def test_media_group_skips_what_cannot_be_compressed(tmp_path, monkeypatch, log_
     assert log_calls == [('|WARNING| ' + reason, 'red')]
     assert fake.last_error == reason
     assert os.listdir(str(tmp_dir)) == []
+
+
+# MediaGroup: no archive is made for a group of photos, videos or audios
+
+NO_ARCHIVE = "its archive cannot be sent in a media group of the type '{}'"
+DIRECTORY_SKIPPED = 'File skipped: {}: it is a directory: ' + NO_ARCHIVE
+BIG_FILE_SKIPPED = 'File skipped: {}: the file is larger than Config.MAX_DOCUMENT_SIZE: ' + NO_ARCHIVE
+
+
+@pytest.fixture
+def no_archive(monkeypatch):
+    """
+    Fails the test that compresses anything or makes a temp directory.
+    """
+    monkeypatch.setattr(tempfile, 'mkdtemp', failing(AssertionError('a temp directory was made')))
+    monkeypatch.setattr(document_module.File, 'compress', failing(AssertionError('a file was compressed')))
+
+
+@pytest.mark.parametrize('media_type', ['photo', 'video', 'audio'])
+def test_media_group_of_photos_videos_or_audios_skips_what_would_be_sent_as_an_archive(
+        tmp_path, monkeypatch, no_archive, log_calls, media_type
+):
+    """
+    An archive is no photo, video or audio: it was put into the album as one, and Telegram refuses such
+    an album with the good files of its chunk. A directory and a file over the size limit of a document
+    are skipped with their lines, the other files are sent and the result is False.
+    """
+    monkeypatch.setattr(Config, 'MAX_DOCUMENT_SIZE', 30)
+    opened = track_open(monkeypatch, document_module)
+    directory, _ = make_dir(tmp_path)
+    big = tmp_path / 'big.png'
+    big.write_bytes(b'x' * 31)
+    paths = make_files(tmp_path, 2)
+    fake = FakeRequests(True)
+    media_group = MediaGroup(fake, str(tmp_path))
+
+    assert media_group.send([paths[0], str(directory), str(big), paths[1]], 'report', media_type) is False
+
+    reasons = [DIRECTORY_SKIPPED.format(directory, media_type), BIG_FILE_SKIPPED.format(big, media_type)]
+    assert [group_files(call) for call in fake.calls] == [named(paths)]
+    assert media_of(fake.calls[0]) == [
+        {'type': media_type, 'media': 'attach://file0'},
+        {'type': media_type, 'media': 'attach://file1', 'caption': 'report', 'parse_mode': 'Markdown'},
+    ]
+    assert log_calls == [('|WARNING| ' + reason, 'red') for reason in reasons]
+    assert fake.last_error == '; '.join(reasons)
+    assert len(opened) == 2 and all(file.closed for file in opened)
+
+
+@pytest.mark.parametrize('convert', [
+    os.fsencode, pathlib.Path, lambda path: path + os.sep,
+], ids=['bytes', 'PathLike', 'with-separator'])
+def test_media_group_of_photos_skips_a_directory_given_by_a_path_of_any_kind(
+        tmp_path, no_archive, log_calls, convert
+):
+    directory, _ = make_dir(tmp_path)
+    paths = make_files(tmp_path, 1)
+    source = convert(str(directory))
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake, str(tmp_path)).send([source, paths[0]], media_type='photo') is False
+
+    reason = DIRECTORY_SKIPPED.format(os.fsdecode(source), 'photo')
+    assert [group_files(call) for call in fake.calls] == [named(paths)]
+    assert log_calls == [('|WARNING| ' + reason, 'red')]
+    assert fake.last_error == reason
+
+
+def test_media_group_of_photos_sends_a_file_of_the_size_limit_as_it_is(tmp_path, monkeypatch, no_archive, log_calls):
+    monkeypatch.setattr(Config, 'MAX_DOCUMENT_SIZE', 30)
+    exact = tmp_path / 'exact.png'
+    exact.write_bytes(b'x' * 30)
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake, str(tmp_path)).send([str(exact)], media_type='photo') is True
+
+    assert [group_files(call) for call in fake.calls] == [[('exact.png', b'x' * 30)]]
+    assert log_calls == []
+
+
+def test_media_group_of_videos_takes_the_size_limit_of_the_document_class(tmp_path, monkeypatch, no_archive):
+    """
+    The limit is the one that decides what a group of documents compresses: the class value comes before Config.
+    """
+    monkeypatch.setattr(Config, 'MAX_DOCUMENT_SIZE', 10)
+    monkeypatch.setattr(Document, '_MAX_DOCUMENT_SIZE', 30)
+    paths = make_sized_files(tmp_path, [30, 31])
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake, str(tmp_path)).send(paths, media_type='video') is False
+
+    assert [group_files(call) for call in fake.calls] == [named(paths[:1])]
+    assert fake.last_error == BIG_FILE_SKIPPED.format(paths[1], 'video')
+
+
+def test_media_group_of_photos_with_nothing_but_a_directory_sends_the_message_that_there_are_no_files(
+        tmp_path, no_archive, log_calls, echo_calls
+):
+    directory, _ = make_dir(tmp_path)
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake, str(tmp_path)).send([str(directory)], 'nightly', 'photo') is False
+
+    reason = DIRECTORY_SKIPPED.format(directory, 'photo')
+    assert [(call.mode, call.data['text']) for call in fake.calls] == [('sendMessage', 'No files to send. nightly')]
+    assert echo_calls == ['No files to send. nightly']
+    assert log_calls == [('|WARNING| ' + reason, 'red')]
+    assert fake.last_error == reason
+
+
+@pytest.mark.parametrize('path', [None, 5], ids=['None', 'int'])
+def test_media_group_of_photos_skips_what_is_not_a_path_with_its_usual_line(tmp_path, no_archive, log_calls, path):
+    paths = make_files(tmp_path, 1)
+    fake = FakeRequests(True)
+
+    assert MediaGroup(fake, str(tmp_path)).send([path, paths[0]], media_type='photo') is False
+
+    assert [group_files(call) for call in fake.calls] == [named(paths)]
+    assert fake.last_error == 'File skipped: {!r}: the path is not a str, bytes or os.PathLike'.format(path)
 
 
 # MediaGroup: the chunks
@@ -2401,6 +2677,39 @@ def test_document_send_after_a_skipped_file_sends_the_next_one(tmp_path, log_cal
     assert len(fake.calls) == 1 and len(log_calls) == 1
 
 
+def test_document_send_uploads_a_file_whose_name_utf8_cannot_encode_under_an_escaped_name(
+        tmp_path, monkeypatch, log_calls
+):
+    """
+    A request cannot be built with such a name: the document was not sent. It is given to post() with a name
+    that can be encoded: what cannot is written as a backslash escape, the rest of the name stays as it is.
+    """
+    opened = track_open(monkeypatch, document_module)
+    odd = make_odd_file(tmp_path)
+    fake = FakeRequests(True)
+
+    assert Document(fake, str(tmp_path)).send(odd, 'report') is True
+
+    assert len(fake.calls) == 1
+    assert fake.calls[0].names == {'document': ESCAPED_ODD_NAME}
+    assert fake.calls[0].contents == {'document': b'odd name'}
+    assert opened_file_of(fake.calls[0].files['document']) is opened[0]
+    assert len(opened) == 1 and opened[0].closed
+    assert log_calls == []
+
+
+def test_document_send_gives_the_opened_file_itself_when_utf8_can_encode_its_name(tmp_path, monkeypatch):
+    opened = track_open(monkeypatch, document_module)
+    path = tmp_path / u'отчёт.csv'
+    path.write_bytes(b'usual name')
+    fake = FakeRequests(True)
+
+    assert Document(fake, str(tmp_path)).send(str(path)) is True
+
+    assert fake.calls[0].files == {'document': opened[0]}
+    assert fake.calls[0].names == {'document': u'отчёт.csv'}
+
+
 # Document: a directory and a file over the size limit are sent as an archive
 
 @pytest.mark.parametrize('result', [True, False, RuntimeError('post exploded'), KeyboardInterrupt()],
@@ -2434,6 +2743,27 @@ def test_document_send_compresses_a_directory_into_a_private_directory_and_remov
     assert len(opened) == 1 and opened[0].closed
     assert os.listdir(str(tmp_dir)) == []
     assert sorted(os.listdir(str(directory))) == ['a.txt', 'nested']
+
+
+@pytest.mark.parametrize('tail', ['', os.sep], ids=['dir', 'dir-with-separator'])
+def test_document_send_packs_the_files_of_a_directory_that_are_named_like_its_archive(tmp_path, tail):
+    """
+    The archive is written into the private temp directory, so a 'reports.zip' inside the directory 'reports'
+    is a file of the caller, at any depth: it was left out of the archive, and the result was True.
+    """
+    directory, contents = make_dir(tmp_path)
+    (directory / 'reports.zip').write_bytes(b'an archive of the run')
+    (directory / 'nested' / 'reports.zip').write_bytes(b'a deeper one')
+    contents.update({'reports.zip': b'an archive of the run', 'nested/reports.zip': b'a deeper one'})
+    tmp_dir = tmp_path / 'tmp'
+    tmp_dir.mkdir()
+    fake = FakeRequests(True)
+
+    assert Document(fake, str(tmp_dir)).send(str(directory) + tail) is True
+
+    assert os.path.basename(fake.calls[0].files['document'].name) == 'reports.zip'
+    assert unzip(fake.calls[0].contents['document']) == contents
+    assert os.listdir(str(tmp_dir)) == []
 
 
 def test_document_send_compresses_a_file_over_the_size_limit(tmp_path, monkeypatch):
@@ -2678,6 +3008,22 @@ def test_document_send_text_tells_about_a_caption_that_is_cut(tmp_path, log_call
 
     assert [call.data for call in fake.calls] == [{'chat_id': CHAT_ID, 'caption': 'c' * 1000}]
     assert len(log_calls) == 1 and 'its last 3 characters are not sent' in log_calls[0][0]
+
+
+def test_document_send_text_does_not_change_a_caption_of_the_caller_with_a_lone_surrogate(tmp_path):
+    """
+    Only the text gets a backslash escape. The caption is given to post() as it is, which refuses the request
+    (see test_telegram_send_document_with_lone_surrogate_caption_makes_no_request): send_message makes
+    the caption of a long text without the surrogate itself.
+    """
+    fake = FakeRequests(True)
+    caption = u'caption ' + LONE_SURROGATE
+
+    Document(fake, str(tmp_path)).send_text('text ' + LONE_SURROGATE, caption=caption, parse_mode='')
+
+    assert [(call.data, call.files) for call in fake.calls] == [
+        ({'chat_id': CHAT_ID, 'caption': caption}, {'document': ('message.txt', b'text \\ud800')})
+    ]
 
 
 # Message
@@ -3371,6 +3717,75 @@ def test_telegram_send_media_group_forwards_max_request_attempts(tmp_path, monke
     assert calls == [('sendMediaGroup', expected)]
 
 
+@pytest.mark.parametrize('attempts', ['twice', '', 2.5, [3]], ids=['text', 'empty', 'fraction', 'list'])
+def test_telegram_send_media_group_raises_value_error_for_attempts_of_the_call_that_are_no_whole_number(
+        tmp_path, monkeypatch, attempts
+):
+    """
+    By design: post() checks the attempts of a call like the ones of the constructor, and the error is not
+    turned into a False result. It leaves nothing behind: no request, no opened file, no archive.
+    """
+    opened = track_open(monkeypatch, document_module)
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    (tmp_path / 'files').mkdir()
+    directory, _ = make_dir(tmp_path / 'files')
+    paths = make_files(tmp_path / 'files', 1) + [str(directory)]
+    tmp_dir = tmp_path / 'tmp'
+    tmp_dir.mkdir()
+    tg = Telegram(TOKEN, CHAT_ID, str(tmp_dir), interval=0)
+
+    with pytest.raises(ValueError) as error:
+        tg.send_media_group(paths, 'report', max_request_attempts=attempts)
+
+    assert str(error.value) == 'max_request_attempts must be a whole number, got {!r}'.format(attempts)
+    assert calls == []
+    assert len(opened) == 2 and all(file.closed for file in opened)
+    assert os.listdir(str(tmp_dir)) == []
+
+
+@pytest.mark.parametrize('attempts, requests_made', [('2', 2), (3.0, 3), (0, 1)], ids=['text', 'float', 'zero'])
+def test_telegram_send_media_group_takes_attempts_of_the_call_that_are_a_whole_number_of_any_type(
+        tmp_path, monkeypatch, attempts, requests_made
+):
+    calls = fake_http(monkeypatch, rexc.ConnectTimeout('Connection timed out'))
+    tg = Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0)
+
+    assert tg.send_media_group(make_files(tmp_path, 1), max_request_attempts=attempts) is False
+
+    assert len(calls) == requests_made
+
+
+def test_telegram_send_media_group_without_a_chunk_to_send_does_not_check_the_attempts_of_the_call(
+        tmp_path, monkeypatch
+):
+    """
+    The attempts of the call are for the chunks and the full caption: the message that there are no files
+    is sent without them, so post() does not see the value.
+    """
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    tg = Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0)
+
+    assert tg.send_media_group([str(tmp_path / 'missing.txt')], max_request_attempts='twice') is False
+
+    assert [call.url.rsplit('/', 1)[-1] for call in calls] == ['sendMessage']
+    assert tg.last_error == 'File skipped: {}: the file does not exist'.format(tmp_path / 'missing.txt')
+
+
+def test_telegram_send_media_group_without_credentials_does_not_check_the_attempts_of_the_call(
+        no_credentials, tmp_path, monkeypatch
+):
+    """
+    post() looks at the token and the chat id first: without them nothing can be sent, whatever the attempts are.
+    """
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    tg = Telegram(tmp_dir=str(tmp_path))
+
+    assert tg.send_media_group(make_files(tmp_path, 1), max_request_attempts='twice') is False
+
+    assert calls == []
+    assert 'the Telegram token and the chat id are not set' in tg.last_error
+
+
 @pytest.mark.parametrize('kwargs, attempts', [({}, 3), ({'max_request_attempts': 2}, 2)])
 def test_telegram_send_media_group_does_not_multiply_retries(tmp_path, monkeypatch, capsys, kwargs, attempts):
     opened = track_open(monkeypatch, document_module)
@@ -3636,36 +4051,115 @@ def test_telegram_send_media_group_short_caption_with_lone_surrogate_is_sent_jso
     assert json.loads(calls[0].fields['media'])[-1]['caption'] == caption
 
 
-def test_telegram_send_message_long_text_with_lone_surrogate_is_uploaded_with_a_backslash_escape(tmp_path, monkeypatch):
+@pytest.mark.parametrize('position', [
+    0, 10, Config.MAX_CAPTCHA_LENGTH - 1, Config.MAX_CAPTCHA_LENGTH, Config.MAX_MESSAGE_LENGTH,
+], ids=['first', 'in-the-caption', 'last-of-the-caption', 'after-the-caption', 'last-of-the-text'])
+def test_telegram_send_message_long_text_with_lone_surrogate_is_uploaded_with_a_backslash_escape(
+        tmp_path, monkeypatch, capsys, position
+):
+    """
+    The text is uploaded wherever the surrogate stands. In the start of the text it is in the caption of
+    the document as well, where the body of the request could not be built with it: the caption has the escape too.
+    """
     calls = fake_http(monkeypatch, FakeResponse(200))
+    text = 'm' * position + LONE_SURROGATE + 'm' * (Config.MAX_MESSAGE_LENGTH - position)
+    escaped = text.replace(LONE_SURROGATE, '\\ud800')
+    tg = Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0)
 
-    assert Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0).send_message(
-        'm' * Config.MAX_MESSAGE_LENGTH + LONE_SURROGATE
-    ) is True
+    assert tg.send_message(text) is True
 
-    assert [call.files for call in calls] == [
-        {'document': ('message.txt', b'm' * Config.MAX_MESSAGE_LENGTH + b'\\ud800')}
-    ]
+    assert [call.files for call in calls] == [{'document': ('message.txt', escaped.encode('ascii'))}]
+    assert calls[0].fields['caption'] == escaped[:Config.MAX_CAPTCHA_LENGTH]
+    assert 'parse_mode' not in calls[0].fields
+    assert capsys.readouterr().out == ''
+    assert tg.last_error is None
     assert os.listdir(str(tmp_path)) == []
 
 
+@pytest.mark.parametrize('position', [10, Config.MAX_CAPTCHA_LENGTH], ids=['in-the-cut-caption', 'after-it'])
 def test_telegram_send_media_group_long_caption_with_lone_surrogate_is_uploaded_with_a_backslash_escape(
-        tmp_path, monkeypatch
+        tmp_path, monkeypatch, position
 ):
+    """
+    The caption of a media item is written as JSON, which has an escape of its own for the surrogate:
+    the cut caption arrives as it is, also with the surrogate in it.
+    """
     calls = fake_http(monkeypatch, FakeResponse(200))
     (tmp_path / 'files').mkdir()
     paths = make_files(tmp_path / 'files', 2)
+    caption = 'c' * position + LONE_SURROGATE + 'c' * (Config.MAX_CAPTCHA_LENGTH - position)
 
-    assert Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0).send_media_group(
-        paths, caption='c' * Config.MAX_CAPTCHA_LENGTH + LONE_SURROGATE
-    ) is True
+    assert Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0).send_media_group(paths, caption=caption) is True
 
     assert len(calls) == 1
     assert uploaded_group(calls[0]) == named(paths) + [
-        ('full_caption.txt', b'c' * Config.MAX_CAPTCHA_LENGTH + b'\\ud800')
+        ('full_caption.txt', caption.replace(LONE_SURROGATE, '\\ud800').encode('ascii'))
     ]
-    assert json.loads(calls[0].fields['media'])[-1]['caption'] == 'c' * Config.MAX_CAPTCHA_LENGTH
+    assert json.loads(calls[0].fields['media'])[-1]['caption'] == caption[:Config.MAX_CAPTCHA_LENGTH]
     assert os.listdir(str(tmp_path)) == ['files']
+
+
+def test_telegram_send_media_group_sends_the_chunk_that_has_a_file_name_utf8_cannot_encode(
+        tmp_path, monkeypatch, capsys
+):
+    """
+    The body of the request could not be built for the one name, so the other files of its chunk were not sent
+    either. The file is uploaded under its name with a backslash escape.
+    """
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    paths = make_files(tmp_path, CHUNK + 1)
+    odd = make_odd_file(tmp_path)
+    tg = Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0)
+
+    assert tg.send_media_group(paths[:CHUNK] + [odd, paths[CHUNK]], caption='report') is True
+
+    assert [uploaded_group(call) for call in calls] == [
+        named(paths[:CHUNK]), [(ESCAPED_ODD_NAME, b'odd name')] + named(paths[CHUNK:])
+    ]
+    assert capsys.readouterr().out == ''
+    assert tg.last_error is None
+
+
+def test_telegram_send_document_sends_a_file_whose_name_utf8_cannot_encode(tmp_path, monkeypatch, capsys):
+    opened = track_open(monkeypatch, document_module)
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    odd = make_odd_file(tmp_path)
+    tg = Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0)
+
+    assert tg.send_document(odd, caption='report') is True
+
+    assert [call.files for call in calls] == [{'document': (ESCAPED_ODD_NAME, b'odd name')}]
+    assert capsys.readouterr().out == ''
+    assert tg.last_error is None
+    assert len(opened) == 1 and opened[0].closed
+
+
+@pytest.mark.parametrize('send', [
+    lambda tg, path: tg.send_document(path),
+    lambda tg, path: tg.send_media_group([path]),
+], ids=['document', 'media-group'])
+def test_telegram_sends_the_archive_of_a_directory_whose_name_utf8_cannot_encode(tmp_path, monkeypatch, send):
+    """
+    The archive has the name of the directory: it is uploaded under that name with a backslash escape.
+    """
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    (tmp_path / 'tmp').mkdir()
+
+    try:
+        directory, content = make_dir(tmp_path, u'reports\udc80')
+    except (OSError, ValueError):
+        pytest.skip('the file system does not take a file name that is not UTF-8')
+
+    tg = Telegram(TOKEN, CHAT_ID, str(tmp_path / 'tmp'), interval=0)
+
+    assert send(tg, str(directory)) is True
+
+    assert len(calls) == 1
+    (name, archive), = calls[0].files.values()
+    assert name == u'reports\\udc80.zip'
+    assert unzip(archive) == content
+    assert tg.last_error is None
+    assert os.listdir(str(tmp_path / 'tmp')) == []
 
 
 # Telegram: the files that are sent
@@ -4267,6 +4761,37 @@ def test_telegram_send_media_group_compresses_a_directory_into_its_tmp_dir_and_r
     assert all(file.closed for file in opened)
 
 
+def test_telegram_send_media_group_of_photos_sends_the_photos_and_skips_what_would_be_an_archive(
+        tmp_path, system_tmp, monkeypatch, capsys
+):
+    """
+    A directory and a photo over the size limit of a document would be zip archives in the album of photos:
+    they are not sent, the photos are, and the result is False with the two reasons.
+    """
+    monkeypatch.setattr(Config, 'MAX_DOCUMENT_SIZE', 30)
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    (tmp_path / 'files').mkdir()
+    directory, _ = make_dir(tmp_path / 'files')
+    big = tmp_path / 'files' / 'page_3.png'
+    big.write_bytes(b'x' * 31)
+    paths = make_files(tmp_path / 'files', 2, prefix='page')
+    own_tmp = tmp_path / 'own_tmp'
+    own_tmp.mkdir()
+    tg = Telegram(TOKEN, CHAT_ID, str(own_tmp), interval=0)
+
+    assert tg.send_media_group([paths[0], str(directory), paths[1], str(big)], 'pages', 'photo') is False
+
+    reasons = [DIRECTORY_SKIPPED.format(directory, 'photo'), BIG_FILE_SKIPPED.format(big, 'photo')]
+    assert [uploaded_group(call) for call in calls] == [named(paths)]
+    assert json.loads(calls[0].fields['media']) == [
+        {'type': 'photo', 'media': 'attach://file0'},
+        {'type': 'photo', 'media': 'attach://file1', 'caption': 'pages', 'parse_mode': 'Markdown'},
+    ]
+    assert plain(capsys.readouterr().out).splitlines() == ['|WARNING| ' + reason for reason in reasons]
+    assert tg.last_error == '; '.join(reasons)
+    assert os.listdir(str(own_tmp)) == [] and os.listdir(str(system_tmp)) == []
+
+
 def test_telegram_send_media_group_of_three_files_of_20_mb_is_two_requests(tmp_path, monkeypatch):
     calls = fake_http(monkeypatch, FakeResponse(200))
     paths = make_files(tmp_path, 3)
@@ -4293,6 +4818,25 @@ def test_telegram_send_media_group_refuses_a_media_type_that_an_album_cannot_hav
         "Media group was not sent: the media type must be 'photo', 'video', 'audio' or 'document', "
         'not {!r}'.format(media_type)
     )
+    assert calls == [] and opened == []
+    assert tg.last_error == reason
+    assert plain(capsys.readouterr().out) == '|WARNING| ' + reason + '\n'
+
+
+@pytest.mark.parametrize('parse_mode', [b'HTML', {'HTML'}], ids=['bytes', 'set'])
+def test_telegram_send_media_group_refuses_a_parse_mode_that_json_cannot_write(
+        tmp_path, monkeypatch, capsys, parse_mode
+):
+    """
+    Nothing is raised into the caller: the result is False and last_error tells why.
+    """
+    opened = track_open(monkeypatch, document_module)
+    calls = fake_http(monkeypatch, FakeResponse(200))
+    tg = Telegram(TOKEN, CHAT_ID, str(tmp_path), interval=0)
+
+    assert tg.send_media_group(make_files(tmp_path, 2), 'report', parse_mode=parse_mode) is False
+
+    reason = 'Media group was not sent: the parse mode must be a str, not {!r}'.format(parse_mode)
     assert calls == [] and opened == []
     assert tg.last_error == reason
     assert plain(capsys.readouterr().out) == '|WARNING| ' + reason + '\n'

@@ -32,7 +32,8 @@ class Message(Send):
         A message longer than Config.MAX_MESSAGE_LENGTH is sent as the document message.txt, which is uploaded
         from memory: no file is written. Its caption is the start of the message, cut to
         Config.MAX_CAPTCHA_LENGTH and sent as plain text whatever parse_mode is: the cut can split an entity
-        of the markup, and the whole text is in the document.
+        of the markup, and the whole text is in the document. A character that UTF-8 cannot encode (a lone
+        surrogate) is written as a backslash escape, in the document and in its caption.
 
         :param message: The message to send. None means an empty text, bytes are decoded as UTF-8,
             any other value that is not a str is converted to one. An empty text is sent as it is:
@@ -51,7 +52,7 @@ class Message(Send):
         max_length = Config.MAX_MESSAGE_LENGTH if self._MAX_MESSAGE_LENGTH is None else self._MAX_MESSAGE_LENGTH
 
         if len(message) > max_length:
-            caption = self.document.caption.prepare(message)
+            caption = self._get_caption(message)
             return self.document.send_text(message, 'message.txt', caption=caption, parse_mode='')
 
         return self._post(
@@ -78,6 +79,20 @@ class Message(Send):
             file.write(self._text(message))
 
         return doc_path
+
+    def _get_caption(self, message: str) -> str:
+        """
+        Returns the caption of message.txt: the start of the message as the document has it, cut to
+        Config.MAX_CAPTCHA_LENGTH. A character that UTF-8 cannot encode (a lone surrogate) is a backslash
+        escape there, and a request cannot be built with the character itself.
+
+        :param message: The text of the message.
+        :return: The caption.
+        """
+        caption = self.document.caption
+        # The escape makes the text longer, never shorter: what stands after the limit cannot get into the caption
+        start = caption.prepare(message).encode('utf-8', 'backslashreplace').decode('utf-8')
+        return caption.prepare(start)
 
     def _generate_data(self, message: str, parse_mode: Optional[str]) -> dict:
         """

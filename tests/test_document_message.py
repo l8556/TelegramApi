@@ -1099,6 +1099,53 @@ def test_long_message_with_a_lone_surrogate_is_uploaded_with_a_backslash_escape(
     assert stub.calls[0].files['document'].content == b'm' * MAX_MESSAGE + b'\\ud800'
 
 
+@pytest.mark.parametrize('position', [0, 10, MAX_CAPTION - 1], ids=['first', 'eleventh', 'last-of-the-caption'])
+def test_long_message_with_a_lone_surrogate_in_its_start_has_the_escape_in_its_caption_too(stub, position):
+    """
+    The caption is the start of the message, and a request cannot be built with a lone surrogate: the message
+    was not sent. The caption has the backslash escape that the document has, and it is cut to the limit after
+    the escape, which makes the text longer.
+    """
+    text = 'm' * position + u'\udc80' + 'm' * MAX_MESSAGE
+    escaped = 'm' * position + u'\\udc80' + 'm' * MAX_MESSAGE
+
+    assert Message(stub).send(text) is True
+
+    assert [call.mode for call in stub.calls] == ['sendDocument']
+    assert stub.calls[0].data == {'chat_id': CHAT_ID, 'caption': escaped[:MAX_CAPTION]}
+    assert len(stub.calls[0].data['caption']) == MAX_CAPTION
+    assert stub.calls[0].files['document'].content == escaped.encode('ascii')
+
+
+def test_long_message_with_a_lone_surrogate_after_its_start_has_the_start_as_its_caption(stub):
+    text = 'm' * MAX_CAPTION + u'\udc80' + 'm' * MAX_MESSAGE
+
+    assert Message(stub).send(text) is True
+
+    assert stub.calls[0].data == {'chat_id': CHAT_ID, 'caption': 'm' * MAX_CAPTION}
+
+
+def test_long_message_caption_with_an_escape_is_cut_to_the_caption_limit_in_use(stub, monkeypatch):
+    monkeypatch.setattr(Config, 'MAX_CAPTCHA_LENGTH', 8)
+
+    assert Message(stub).send(u'ab\ud800' + 'm' * MAX_MESSAGE) is True
+
+    assert stub.calls[0].data == {'chat_id': CHAT_ID, 'caption': u'ab\\ud800'}
+
+
+def test_long_message_caption_keeps_what_utf8_can_encode(stub):
+    """
+    Only what UTF-8 cannot encode becomes an escape: a backslash, Cyrillic and an emoji stay as they are.
+    """
+    start = u'C:\\reports\\отчёт \U0001F600 \\udc80 '
+    text = start + 'm' * MAX_MESSAGE
+
+    assert Message(stub).send(text) is True
+
+    assert stub.calls[0].data == {'chat_id': CHAT_ID, 'caption': text[:MAX_CAPTION]}
+    assert stub.calls[0].data['caption'].startswith(start)
+
+
 @pytest.mark.parametrize('result', [True, False])
 def test_long_message_result_of_post_is_returned(tmp_path, result):
     requests = StubRequests(result)
@@ -1545,6 +1592,51 @@ def test_error_of_the_iterable_of_paths_is_not_taken_for_one_path():
 
     with pytest.raises(TypeError, match='the search of the reports failed'):
         Send._paths(found_reports())
+
+
+# ---------------------------------------------------------------- Send: the name of an uploaded file
+
+@pytest.mark.parametrize('name, escaped', [
+    (u'sur\udc80.csv', u'sur\\udc80.csv'),
+    (u'\udcee\udcf2\udcf7\udcb8\udcf2.csv', u'\\udcee\\udcf2\\udcf7\\udcb8\\udcf2.csv'),
+    (u'half \ud83d emoji.log', u'half \\ud83d emoji.log'),
+    (u'отчёт \udcff ✅.csv', u'отчёт \\udcff ✅.csv'),
+], ids=['one-byte', 'cp1251-name', 'half-of-an-emoji', 'among-cyrillic'])
+def test_file_name_that_utf8_cannot_encode_is_escaped_for_the_upload(name, escaped):
+    """
+    On Linux a file name with bytes that are not UTF-8 is read as a str with lone surrogates (os.listdir,
+    os.fsdecode). A request cannot be built with it: each of them becomes a backslash escape.
+    """
+    assert Send._escape_name(name) == escaped
+    assert Send._escape_name(name).encode('utf-8').decode('utf-8') == escaped
+    assert MediaGroup._get_name(os.path.join('reports', name)) == escaped
+
+
+@pytest.mark.parametrize('name', [
+    'report.csv', u'отчёт ✅ 完成.csv', 'back\\slash and "quotes".txt', '\\udc80.csv', '',
+], ids=['ascii', 'utf8', 'backslash', 'escape-as-text', 'empty'])
+def test_file_name_that_utf8_can_encode_is_uploaded_as_it_is(name):
+    assert Send._escape_name(name) == name
+
+
+def test_opened_document_gets_a_name_for_the_upload_only_when_utf8_cannot_encode_its_own():
+    """
+    requests names an uploaded file after the opened file. With a name that cannot be encoded the document is given
+    to post() as (name, file); any other document is the opened file itself, as before.
+    """
+    odd = SimpleNamespace(name=os.path.join('reports', u'sur\udc80.csv'))
+    usual = SimpleNamespace(name=os.path.join(u'reports\udc80', u'отчёт.csv'))
+
+    assert Document._with_name(odd) == (u'sur\\udc80.csv', odd)
+    assert Document._with_name(odd)[1] is odd
+    assert Document._with_name(usual) is usual
+
+
+@pytest.mark.parametrize('name', [None, 7, b'report.csv'], ids=['None', 'int', 'bytes'])
+def test_opened_document_whose_name_is_not_a_str_is_given_as_it_is(name):
+    document = SimpleNamespace(name=name)
+
+    assert Document._with_name(document) is document
 
 
 # ---------------------------------------------------------------- Send: a skipped file and the reasons of a failure

@@ -17,6 +17,7 @@ from conftest import TOKEN, CHAT_ID
 from telegram import Config, Telegram, set_log_handler
 
 request_module = importlib.import_module('telegram.Send.tools.telegram_request')
+media_group_module = importlib.import_module('telegram.Send.MediaGroup')
 
 README = (Path(__file__).resolve().parent.parent / 'README.md').read_text(encoding='utf-8')
 # The README as one line: a sentence is found wherever its lines are broken
@@ -109,6 +110,10 @@ def test_readme_gives_the_value_behind_a_default_of_none(name, value):
     f"A caption longer than {Config.MAX_CAPTCHA_LENGTH} characters is cut",
     f"so is a file larger than {Config.MAX_DOCUMENT_SIZE // 10 ** 6} MB.",
     f"An archive that is still larger than {Config.MAX_DOCUMENT_SIZE // 10 ** 6} MB is sent anyway",
+    (
+        f"With the other media types a directory and a file larger than {Config.MAX_DOCUMENT_SIZE // 10 ** 6} MB "
+        f"are skipped"
+    ),
     (
         f"a chunk has at most {Config.MAX_MEDIA_GROUP_LENGTH} files "
         f"and at most {Config.MAX_MEDIA_GROUP_SIZE // 10 ** 6} MB"
@@ -262,3 +267,49 @@ def test_docstring_of_send_media_group_lists_the_media_types_of_the_bot_api():
 
     assert ":param media_type: Type of media: 'photo', 'video', 'audio' or 'document'." in text
     assert 'voice' not in text and 'animation' not in text
+
+
+@pytest.mark.parametrize('method, sentence', [
+    (
+        Telegram.send_media_group,
+        ':raises ValueError: If max_request_attempts is given and is not a whole number: it is checked like '
+        'the one of the constructor, when the first chunk is sent.'
+    ),
+    (
+        media_group_module.MediaGroup.send,
+        ':raises ValueError: If max_request_attempts is given and is not a whole number: post() checks it like '
+        'the one of the constructor of TelegramRequests, when the first chunk is sent.'
+    ),
+    (
+        request_module.TelegramRequests.post,
+        ':raises ValueError: If max_request_attempts is given and is not a whole number: it is checked like '
+        'the one of the constructor, after the token and the chat id and before the request is prepared.'
+    ),
+], ids=['Telegram.send_media_group', 'MediaGroup.send', 'TelegramRequests.post'])
+def test_docstring_tells_that_max_request_attempts_of_a_call_raises_value_error(method, sentence):
+    """
+    The attempts of one call are checked like the ones of the constructor, and a wrong value is raised,
+    not turned into a False result: a method that takes them has to say so.
+    """
+    text = ' '.join(method.__doc__.split())
+
+    assert sentence in text
+
+
+@pytest.mark.parametrize('attempts', ['twice', '', 2.5, [3]], ids=['text', 'empty', 'fraction', 'list'])
+def test_readme_tells_that_max_request_attempts_of_a_media_group_raises_value_error(tmp_path, monkeypatch, attempts):
+    requests_made = []
+    monkeypatch.setattr(request_module.requests, 'post', lambda *args, **kwargs: requests_made.append(args))
+    path = tmp_path / 'report.txt'
+    path.write_bytes(b'report')
+    tg = Telegram(token=TOKEN, chat_id=CHAT_ID, tmp_dir=str(tmp_path))
+
+    with pytest.raises(ValueError) as error:
+        tg.send_media_group([path], max_request_attempts=attempts)
+
+    assert str(error.value) == f"max_request_attempts must be a whole number, got {attempts!r}"
+    assert requests_made == []
+    assert (
+        'The `max_request_attempts` that `send_media_group` takes for its own requests is checked '
+        'in the same way: a value that is not a whole number raises `ValueError` out of that call.'
+    ) in TEXT
