@@ -32,6 +32,7 @@ from ...config import Config
 # ChunkedEncodingError, SSLError and ProxyError; the rest are low-level errors that requests may let through.
 # ValueError and OverflowError are caught too but never retried: they fail the same way every time (InvalidURL,
 # MissingSchema, an invalid timeout, a proxy url or a redirect Location that urllib cannot parse).
+# A RuntimeError of requests.post is not one of them: post() catches it on its own and never retries it.
 NETWORK_ERRORS = (RequestException, Urllib3HTTPError, HTTPException, OSError, ValueError, OverflowError)
 MAX_ERROR_LENGTH = 500
 # A retry is not started when less time than this is left (or less than the read timeout, if that is shorter):
@@ -54,7 +55,8 @@ class _TokenFilter(logging.Filter):
     """
     Masks bot tokens in the records of urllib3, which logs every request at DEBUG level with its path:
     'POST /bot<token>/sendMessage'. A caller that turns DEBUG on for the root logger would get the token
-    in its log.
+    in its log. At WARNING level urllib3 logs the whole url of a request whose answer has headers that
+    cannot be parsed, 'Failed to parse headers (url=...)': any handler of the root logger gets that record.
 
     Only the exact tokens that were added are masked, as they are and percent-encoded, and a record without
     one of them is left as it is. A token shorter than MIN_SECRET_LENGTH is masked only where it stands
@@ -62,7 +64,9 @@ class _TokenFilter(logging.Filter):
 
     There is one filter for the process, _TOKEN_FILTER: every TelegramRequests adds its token to it.
     """
-    LOGGER = 'urllib3.connectionpool'
+    # The loggers of the two records: a filter of a logger does not get the records of the loggers under it,
+    # so one filter on 'urllib3' would not do
+    LOGGERS = ('urllib3.connectionpool', 'urllib3.connection')
 
     def __init__(self):
         super().__init__()
@@ -72,7 +76,7 @@ class _TokenFilter(logging.Filter):
 
     def add(self, token) -> None:
         """
-        Adds a token to mask and puts the filter on the logger of urllib3, if it is not there yet.
+        Adds a token to mask and puts the filter on the loggers of urllib3, where it is not there yet.
 
         :param token: The token. Nothing is added for an empty one.
         """
@@ -82,7 +86,8 @@ class _TokenFilter(logging.Filter):
             if not token:
                 return
 
-            logging.getLogger(self.LOGGER).addFilter(self)
+            for name in self.LOGGERS:
+                logging.getLogger(name).addFilter(self)
 
             if token in self._tokens:
                 return
@@ -120,13 +125,14 @@ class _TokenFilter(logging.Filter):
 
     def clear(self) -> None:
         """
-        Forgets the tokens and takes the filter off the logger: for tests.
+        Forgets the tokens and takes the filter off the loggers: for tests.
         """
         with self._lock:
             self._tokens = set()
             self._masks = ()
 
-        logging.getLogger(self.LOGGER).removeFilter(self)
+        for name in self.LOGGERS:
+            logging.getLogger(name).removeFilter(self)
 
     def filter(self, record: logging.LogRecord) -> bool:
         """
@@ -150,6 +156,64 @@ class _TokenFilter(logging.Filter):
 
 
 _TOKEN_FILTER = _TokenFilter()
+
+
+class _TimeIsOver(Exception):
+    """
+    The time of a post() has passed inside one block of its answer: raised by _AnswerReader.
+    It is not an OSError: urllib3 would turn that into an error of its own, and the reason would be lost.
+    """
+
+
+class _AnswerReader(io.RawIOBase):
+    """
+    Stands between http.client and the buffered reader of the socket it reads an answer from
+    (see TelegramRequests._limit_reads) and ends a block of the body that does not come.
+
+    For one block urllib3 and http.client may read the socket many times: compressed bytes that give
+    no output, a chunk-size line or trailers that come byte by byte. Every read brings its bytes within
+    the timeout of the socket, so no timeout ends such a block. Here the first read of a block is always
+    made, so an answer that has arrived is not lost, and a later one raises _TimeIsOver once the deadline
+    has passed.
+
+    :param reader: The buffered reader of the socket, the one http.client had.
+    :param deadline: The time.monotonic() value at which the time of the post() is over.
+    :param cut_timeout: Called before every read of a block but the first: it sets the timeout of the socket
+        to the time left, as it is set before the first one.
+    """
+
+    def __init__(self, reader: io.BufferedReader, deadline: float, cut_timeout):
+        super().__init__()
+        self._reader = reader
+        self._deadline = deadline
+        self._cut_timeout = cut_timeout
+        self.reads = 0  # Reads made for the current block: set to 0 before every block
+
+    def readable(self) -> bool:
+        return True
+
+    def fileno(self) -> int:
+        return self._reader.fileno()
+
+    def readinto(self, buffer) -> int:
+        if self.reads:
+            if time.monotonic() >= self._deadline:
+                raise _TimeIsOver('the time limit has passed')
+
+            self._cut_timeout()
+
+        self.reads += 1
+        # read1 gives the bytes that the reader holds already and does not read the socket then:
+        # readinto1 may read it for the rest of the buffer, and a whole answer has no more bytes to wait for
+        block = self._reader.read1(len(buffer))
+        buffer[:len(block)] = block
+        return len(block)
+
+    def close(self) -> None:
+        try:
+            self._reader.close()
+        finally:
+            super().close()
 
 
 class _FilePart:
@@ -332,8 +396,9 @@ class TelegramRequests:
     with the token and the proxy passwords masked. It is None after a post() that returned True and before
     the first call.
 
-    urllib3 logs the path of every request, which has the token, at DEBUG level. Creating an object adds
-    its token to the filter that masks it in those records (see _TokenFilter).
+    urllib3 logs the path of every request, which has the token, at DEBUG level, and the url of a request
+    whose answer has headers that cannot be parsed at WARNING level. Creating an object adds its token to
+    the filter that masks it in those records (see _TokenFilter).
 
     :param token: Telegram bot token.
     :param chat_id: ID of the chat where messages are sent.
@@ -502,6 +567,12 @@ class TelegramRequests:
                     allow_redirects=False,
                     stream=True
                 )
+            except RuntimeError as e:
+                # Not an error of the network. requests reads the body of a redirect (a 3xx answer with
+                # a Location header) itself, and urllib3 refuses the read it makes after a compressed body
+                # that broke off. An answer has come, so the request is not sent again
+                last_error = self._error_text(e)
+                return self._fail(f"|WARNING| Unable to send {target}: {last_error}", last_error)
             except NETWORK_ERRORS as e:
                 last_error = self._error_text(e)
                 uploaded = body.tell()
@@ -898,7 +969,8 @@ class TelegramRequests:
         The reading stops after MAX_ANSWER_SIZE bytes: what is returned is then longer than that.
         It also stops when the time is over. The first block is always taken, and after the deadline one more
         read is made, which may find the end of the body: an answer that has arrived by then is not lost.
-        A block that still brings bytes then is not taken.
+        A block that still brings bytes then is not taken. A block that does not come, because the socket
+        brings only bytes that give no byte of the body, is not waited for past the deadline either.
 
         :return: The bytes that were read and why the body was not read to its end: the name of the error
             class or a note about the time. None when the end was reached or the size was passed.
@@ -918,6 +990,8 @@ class TelegramRequests:
                     break
 
                 expired = time.monotonic() >= deadline
+        except _TimeIsOver:
+            problem = 'the time limit has passed'
         except Exception as e:
             problem = type(e).__name__
         finally:
@@ -931,11 +1005,14 @@ class TelegramRequests:
 
         A block is what one read of the socket brings (read1 of urllib3 2.2 and newer): a body that arrives
         byte by byte gives many small blocks, so the caller can stop between them. Before every read
-        the timeout of the socket is cut to the time left.
+        the timeout of the socket is cut to the time left. A block that takes more reads, because they bring
+        no byte of the body, is ended at the deadline by an _AnswerReader.
 
         An answer whose body is in memory already is cut into blocks: requests reads the body of a redirect
         (a 3xx with a Location) itself, before post() gets the answer. With an older urllib3 the body is read
         as requests does it: there a block is waited for until it is full.
+
+        :raises _TimeIsOver: If the deadline has passed inside a block.
         """
         raw = getattr(response, 'raw', None)
         read1 = getattr(raw, 'read1', None)
@@ -944,14 +1021,43 @@ class TelegramRequests:
             yield from response.iter_content(ANSWER_BLOCK_SIZE)
             return
 
+        reader = self._limit_reads(raw, deadline)
+
         while True:
             self._cut_read_timeout(raw, deadline)
+
+            if reader is not None:
+                reader.reads = 0
+
             block = read1(ANSWER_BLOCK_SIZE, decode_content=True)
 
             if not block:
                 return
 
             yield block
+
+    def _limit_reads(self, raw, deadline: float) -> Optional[_AnswerReader]:
+        """
+        Puts an _AnswerReader in the place of the reader that http.client takes the answer from, so that
+        a block of the body is not read past the deadline.
+
+        :param raw: The urllib3 response of the answer.
+        :return: The reader, or None when the reader of the answer cannot be reached or is not the one that
+            http.client makes for a socket (an answer of another library): the answer is then read as it is,
+            and a block is limited only by the timeout of every read of the socket.
+        """
+        try:
+            answer = raw._fp
+            reader = answer.fp
+
+            if not isinstance(reader, io.BufferedReader):
+                return None
+
+            limited = _AnswerReader(reader, deadline, lambda: self._cut_read_timeout(raw, deadline))
+            answer.fp = io.BufferedReader(limited)
+            return limited
+        except Exception:
+            return None
 
     def _cut_read_timeout(self, raw, deadline: float) -> None:
         """

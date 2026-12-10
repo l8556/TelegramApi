@@ -1706,6 +1706,52 @@ def test_redirect_with_unusable_location_returns_false_after_one_request(
     assert len(lines) == 1 and lines[0].startswith("|WARNING| Unable to send 'sendMessage': "), lines
 
 
+@pytest.mark.parametrize('status', [b'302 Found', b'307 Temporary Redirect'])
+def test_redirect_whose_compressed_body_breaks_off_returns_false_after_one_request(
+        make_requests, real_network, raw_server, capsys, status
+):
+    """
+    Real requests and urllib3: requests reads the body of a redirect itself, even with allow_redirects=False.
+    Here the connection closes inside the compressed page. requests then reads the rest once more without
+    decoding it, which urllib3 refuses with a RuntimeError: not an error of the network, and still it must
+    not leave post(). An answer has come, so the request is not sent again.
+    """
+    page = gzip.compress(b'<html>' + b'<p>Sign in to the network</p>' * 500 + b'</html>')
+    head = (
+        b'HTTP/1.1 %s\r\nLocation: /login\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\n'
+        b'Content-Length: %d\r\n\r\n' % (status, len(page))
+    )
+    server = raw_server(head + page[:len(page) * 2 // 3], OK_ANSWER)
+    tg = make_requests(timeout=(5, 5), max_request_attempts=3)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    lines = output_lines(capsys)
+    assert sent_fields(server) == [MESSAGE], lines
+    assert len(lines) == 1 and lines[0].startswith("|WARNING| Unable to send 'sendMessage': RuntimeError: "), lines
+    assert tg.last_error == lines[0].partition("'sendMessage': ")[2]
+
+
+def test_runtime_error_from_requests_post_returns_false_after_one_call(make_requests, fake_post, clock, capsys):
+    """
+    The error that requests.post raises for a redirect whose compressed body breaks off. Its text is printed
+    like the one of any other error: without secrets.
+    """
+    refused = 'Calling read(decode_content=False) is not supported after read(decode_content=True) was called.'
+    post = fake_post(RuntimeError(f"{refused} /bot{TOKEN}/sendMessage"), response(200))
+    tg = make_requests(max_request_attempts=3, interval=2)
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert len(post.calls) == 1
+    assert clock.sleeps == []
+    assert output_lines(capsys) == [
+        f"|WARNING| Unable to send 'sendMessage': RuntimeError: {refused} /bot***/sendMessage"
+    ]
+    assert tg.last_error == f"RuntimeError: {refused} /bot***/sendMessage"
+
+
 # 7. 5xx with an HTML body
 
 @pytest.mark.parametrize('status_code', [500, 502, 503, 504])
@@ -5329,6 +5375,198 @@ def test_body_that_requests_has_read_already_is_not_read_from_the_socket(make_re
     assert output_lines(capsys) == ["|WARNING| Telegram rejected 'sendMessage': HTTP 302: <html>Moved</html>"]
 
 
+# One block of a real answer may take many reads of the socket: _AnswerReader ends it at the deadline
+
+class SocketReader(io.RawIOBase):
+    """
+    Stands in for the socket of an answer under its buffered reader. Every read gives the next piece after
+    `seconds` of the clock, an exception among the pieces is raised in its place, and after the last piece
+    the stream is at its end. The reads are counted.
+    """
+
+    def __init__(self, pieces, clock: FakeClock = None, seconds: float = 0):
+        super().__init__()
+        self.pieces = iter(pieces)
+        self.clock = clock
+        self.seconds = seconds
+        self.reads = 0
+
+    def readable(self):
+        return True
+
+    def fileno(self):
+        return 7
+
+    def readinto(self, buffer):
+        self.reads += 1
+        if self.clock is not None:
+            self.clock.now += self.seconds
+
+        piece = next(self.pieces, b'')
+        if isinstance(piece, BaseException):
+            raise piece
+        buffer[:len(piece)] = piece
+        return len(piece)
+
+
+def test_answer_reader_ends_a_line_that_comes_byte_by_byte_when_the_time_is_over(clock):
+    """
+    http.client reads a chunk-size line with readline(), which reads the socket until the line has its end.
+    """
+    sock = SocketReader(iter(lambda: b'a', None), clock, seconds=10)
+    reader = tr_module._AnswerReader(io.BufferedReader(sock), clock.now + 30, lambda: None)
+
+    with pytest.raises(tr_module._TimeIsOver):
+        io.BufferedReader(reader).readline()
+
+    assert sock.reads == 3  # at 0, 10 and 20 s: at 30 s, the deadline itself, the socket is not read any more
+
+
+def test_answer_reader_makes_the_first_read_of_every_block_whatever_the_time_is(clock):
+    """
+    The read after the deadline may find the rest of an answer that has arrived.
+    """
+    sock = SocketReader([b'ab', b'cd', b'ef'])
+    reader = tr_module._AnswerReader(io.BufferedReader(sock), clock.now - 1, lambda: None)
+    buffered = io.BufferedReader(reader)
+
+    assert buffered.read1(100) == b'ab'
+    with pytest.raises(tr_module._TimeIsOver):
+        buffered.read1(100)
+
+    reader.reads = 0  # the next block
+    assert buffered.read1(100) == b'cd'
+    assert sock.reads == 2
+
+
+def test_answer_reader_cuts_the_timeout_before_every_read_of_a_block_but_the_first(clock):
+    cuts = []
+    sock = SocketReader([b'a', b'b', b'c\n', b'd\n'], clock, seconds=10)
+    reader = tr_module._AnswerReader(io.BufferedReader(sock), clock.now + 100, lambda: cuts.append(clock.now))
+    buffered = io.BufferedReader(reader)
+
+    assert buffered.readline() == b'abc\n'
+    assert cuts == [1010, 1020]
+
+    reader.reads = 0
+    assert buffered.readline() == b'd\n'
+    assert cuts == [1010, 1020]
+
+
+def test_answer_reader_gives_the_bytes_that_have_come_without_a_read_of_the_socket():
+    """
+    The start of the body comes with the headers and waits in the reader of the socket. A read of the socket
+    for more would wait for bytes that a whole answer does not have. The reader of the socket has the buffer
+    that it has before Python 3.14, smaller than a block of the answer.
+    """
+    sock = SocketReader([b'HTTP/1.1 200 OK\r\n{"ok":true}', AssertionError('the socket was read for more')])
+    socket_reader = io.BufferedReader(sock, 8192)
+    assert socket_reader.readline() == b'HTTP/1.1 200 OK\r\n'
+    buffered = io.BufferedReader(tr_module._AnswerReader(socket_reader, 2000, lambda: None), ANSWER_BLOCK)
+
+    assert buffered.read1(ANSWER_BLOCK) == b'{"ok":true}'
+    assert sock.reads == 1
+
+
+def test_answer_reader_closes_the_reader_of_the_socket_and_has_its_file_number():
+    sock = SocketReader([])
+    socket_reader = io.BufferedReader(sock)
+    reader = tr_module._AnswerReader(socket_reader, 2000, lambda: None)
+    buffered = io.BufferedReader(reader)
+
+    assert buffered.fileno() == 7
+
+    buffered.close()
+
+    assert reader.closed and socket_reader.closed and sock.closed
+
+
+def test_reads_of_an_answer_of_http_client_are_limited(make_requests, clock):
+    """
+    urllib3 keeps the http.client response in _fp, and that one reads the socket through its fp.
+    The reads of a block after the first get the timeout of the socket cut to the time left.
+    """
+    timeouts = []
+    sock = SocketReader([b'{"ok":', b' true}\n', b'more'], clock, seconds=15)
+    raw = SimpleNamespace(
+        _fp=SimpleNamespace(fp=io.BufferedReader(sock)),
+        connection=SimpleNamespace(sock=SimpleNamespace(settimeout=timeouts.append))
+    )
+
+    reader = make_requests(timeout=(30, 20))._limit_reads(raw, clock.now + 25)
+
+    assert isinstance(reader, tr_module._AnswerReader)
+    assert isinstance(raw._fp.fp, io.BufferedReader) and raw._fp.fp.raw is reader
+    assert raw._fp.fp.readline() == b'{"ok": true}\n'
+    assert timeouts == [10]
+
+    with pytest.raises(tr_module._TimeIsOver):
+        raw._fp.fp.readline()
+
+    assert sock.reads == 2
+
+
+@pytest.mark.parametrize('make_raw', [
+    pytest.param(lambda: RawAnswer([]), id='no http.client response'),
+    pytest.param(lambda: SimpleNamespace(_fp=None), id='no response any more'),
+    pytest.param(lambda: SimpleNamespace(_fp=SimpleNamespace(fp=None)), id='closed response'),
+    pytest.param(lambda: SimpleNamespace(_fp=SimpleNamespace(fp=io.BytesIO(b'{}'))), id='another reader'),
+    pytest.param(lambda: None, id='no raw answer'),
+])
+def test_reads_of_an_answer_without_a_reader_of_http_client_are_left_as_they_are(make_requests, make_raw):
+    raw = make_raw()
+    fp = getattr(getattr(raw, '_fp', None), 'fp', None)
+
+    assert make_requests()._limit_reads(raw, 2000) is None
+
+    assert getattr(getattr(raw, '_fp', None), 'fp', None) is fp
+
+
+class HttpClientAnswer:
+    """
+    Stands in for the urllib3 response of an answer that http.client reads from `sock`. read1() is one read1()
+    of the reader that the http.client response has at that moment: post() puts its own one there.
+    """
+
+    def __init__(self, sock: SocketReader):
+        self._fp = SimpleNamespace(fp=io.BufferedReader(sock))
+
+    def read1(self, amt=None, decode_content=None):
+        return self._fp.fp.read1(amt)
+
+    def close(self):
+        self._fp.fp.close()
+
+
+def test_read_that_looks_for_the_end_of_the_body_after_the_deadline_is_not_refused(
+        make_requests, fake_post, clock, capsys
+):
+    """
+    Every block starts its count of reads anew. The second block comes after the 50 s of max_send_time,
+    and the read after it finds the end of the body: the body is whole and says that the request was
+    not accepted. A count that went on would refuse that read, and the status 200 alone would mean a success.
+    """
+    sock = SocketReader([b'{"ok":false,', b'"description":"Unauthorized"}'], clock, seconds=30)
+    fake_post(streamed_response(200, HttpClientAnswer(sock)))
+
+    assert make_requests(max_send_time=50).post('sendMessage', data=MESSAGE) is False
+
+    assert sock.reads == 3
+    assert sock.closed
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}Unauthorized"]
+
+
+def test_block_that_was_ended_by_the_time_limit_is_told_as_not_read_in_time(make_requests):
+    raw = RawAnswer([b'{"ok":', tr_module._TimeIsOver('the time limit has passed')])
+    tg = make_requests()
+
+    assert tg._read_content(streamed_response(502, raw), 2000) == (b'{"ok":', 'the time limit has passed')
+    assert raw.closes == 1
+    assert tg._read_body(streamed_response(502, RawAnswer([tr_module._TimeIsOver()])), 2000) == (
+        {'description': NOT_READ_IN_TIME}, False
+    )
+
+
 # The encoding of the answer
 
 @pytest.mark.parametrize('content, encoding, expected', [
@@ -5595,6 +5833,111 @@ def test_real_socket_of_the_answer_gets_the_time_left_as_its_timeout(
         f"|WARNING| Attempt 1/10 to send 'sendMessage' failed: {not_read}",
         f"|WARNING| Telegram send failed after 1 attempts / 120 s: {not_read}",
     ]
+
+
+# A block of the answer that never comes: the peer goes on sending bytes that give no byte of the body
+
+GZIP_HEAD = gzip.compress(b'')[:10]
+EMPTY_DEFLATE_BLOCK = b'\x00\x00\x00\xff\xff'  # a stored block without bytes that is not the last one
+MAX_PIECES = 500
+
+
+def endless(start: bytes, piece: bytes, clock: FakeClock, sent: list, gap: float = 0.02):
+    """
+    A behaviour of RawServer: the start of an answer, then the same piece again and again with a real pause
+    after each, until the client closes the connection or MAX_PIECES pieces were sent (10 s). The pieces
+    are counted in `sent`. With the third piece the clock moves 100 s: the time of the post() is over while
+    the answer is still read.
+    """
+    def _answer(connection):
+        connection.sendall(start)
+
+        for _ in range(MAX_PIECES):
+            connection.sendall(piece)
+            sent.append(piece)
+
+            if len(sent) == 3:
+                clock.now += 100
+
+            threading.Event().wait(gap)
+
+    return _answer
+
+
+ENDLESS_BLOCKS = [
+    pytest.param(
+        b'Content-Encoding: gzip\r\n\r\n' + GZIP_HEAD, EMPTY_DEFLATE_BLOCK, id='compressed bytes that give no output'
+    ),
+    pytest.param(b'Transfer-Encoding: chunked\r\n\r\n0\r\n', b'X-Trailer: 1\r\n', id='trailers without an end'),
+    pytest.param(b'Transfer-Encoding: chunked\r\n\r\n5;', b'a', id='chunk-size line byte by byte'),
+]
+
+
+@pytest.mark.parametrize('start, piece', ENDLESS_BLOCKS)
+@pytest.mark.parametrize('status, expected, lines', [
+    pytest.param(b'200 OK', True, [], id='200'),
+    pytest.param(b'502 Bad Gateway', False, [
+        f"|WARNING| Attempt 1/10 to send 'sendMessage' failed: HTTP 502: {NOT_READ_IN_TIME}",
+        f"|WARNING| Telegram send failed after 1 attempts / 100 s: HTTP 502: {NOT_READ_IN_TIME}",
+    ], id='502'),
+])
+def test_real_block_of_the_answer_that_never_comes_is_stopped_by_max_send_time(
+        make_requests, real_network, raw_server, clock, capsys, start, piece, status, expected, lines
+):
+    """
+    Real requests and urllib3: the peer keeps the framing of the body busy and gives no byte of the body.
+    Every read of the socket brings a piece in time, so no timeout ends the wait, and urllib3 and http.client
+    go on reading inside one read1(): only max_send_time (40 s here) can stop it. The server is stopped
+    by the closed connection long before it gives up by itself.
+    """
+    sent = []
+    head = b'HTTP/1.1 %s\r\nContent-Type: application/json\r\n' % status
+    server = raw_server(endless(head + start, piece, clock, sent))
+    tg = make_requests(timeout=(5, 5), max_send_time=40)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is expected
+
+    server.close()  # waits for the server thread
+    assert sent_fields(server) == [MESSAGE]
+    assert len(sent) < MAX_PIECES, 'the answer was read for as long as the server went on sending'
+    assert output_lines(capsys) == lines
+
+
+UNAUTHORIZED = b'{"ok":false,"description":"Unauthorized"}'
+
+
+@pytest.mark.parametrize('answer', [
+    pytest.param(b'Content-Length: %d\r\n\r\n%s' % (len(UNAUTHORIZED), UNAUTHORIZED), id='with a length'),
+    pytest.param(
+        b'Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n0\r\n\r\n' % (len(UNAUTHORIZED), UNAUTHORIZED), id='chunked'
+    ),
+    pytest.param(
+        b'Content-Encoding: gzip\r\nContent-Length: %d\r\n\r\n%s'
+        % (len(gzip.compress(UNAUTHORIZED)), gzip.compress(UNAUTHORIZED)),
+        id='compressed'
+    ),
+])
+def test_real_answer_that_has_arrived_when_the_time_is_over_is_read_to_its_end(
+        make_requests, real_network, raw_server, clock, capsys, answer
+):
+    """
+    Real requests and urllib3: the whole answer comes at once, when max_send_time has passed already.
+    Its reading is not refused: the body says that the request was not accepted, and without its end
+    the status 200 alone would mean a success.
+    """
+    def _answer(connection):
+        clock.now += 100
+        connection.sendall(HEAD_200 + answer)
+
+    server = raw_server(_answer)
+    tg = make_requests(timeout=(5, 5), max_send_time=40)
+    tg.tg_host = f"http://127.0.0.1:{server.port}"
+
+    assert tg.post('sendMessage', data=MESSAGE) is False
+
+    assert sent_fields(server) == [MESSAGE]
+    assert output_lines(capsys) == [f"|WARNING| Telegram rejected 'sendMessage': {NOT_OK}Unauthorized"]
 
 
 # last_error: the reason of a failed post(), kept for the caller
@@ -6048,6 +6391,8 @@ def test_proxy_of_the_recheck_without_a_host_is_not_given_to_requests(make_reque
 # The token in the log of urllib3
 
 URLLIB3_LOGGER = 'urllib3.connectionpool'
+CONNECTION_LOGGER = 'urllib3.connection'  # 'Failed to parse headers (url=...)' is written here, at WARNING level
+FILTERED_LOGGERS = [URLLIB3_LOGGER, CONNECTION_LOGGER]
 REQUEST_RECORD = '%s://%s:%s "%s %s %s" %s %s'  # The record urllib3 writes for every request
 
 
@@ -6092,8 +6437,8 @@ def log_record(message: str, *args) -> logging.LogRecord:
     return logging.LogRecord(URLLIB3_LOGGER, logging.DEBUG, __file__, 1, message, args, None)
 
 
-def token_filters() -> list:
-    return [item for item in logging.getLogger(URLLIB3_LOGGER).filters if isinstance(item, tr_module._TokenFilter)]
+def token_filters(name: str = URLLIB3_LOGGER) -> list:
+    return [item for item in logging.getLogger(name).filters if isinstance(item, tr_module._TokenFilter)]
 
 
 @pytest.mark.parametrize('token, path', [
@@ -6115,6 +6460,57 @@ def test_token_is_masked_in_the_debug_log_of_urllib3(
     for handler in urllib3_log:
         assert f'{URLLIB3_LOGGER}: http://127.0.0.1:{server.port} "POST {path} HTTP/1.1" 200 12' in handler.texts
         for form in (token, quote(token, safe=''), requests.utils.requote_uri(token), token.partition(':')[2]):
+            assert not any(form in text for text in handler.texts), handler.texts
+
+
+@pytest.fixture
+def warnings_log():
+    """
+    Collects the warnings of urllib3 about connections, as a script with logging.basicConfig() gets them
+    without turning DEBUG on. The text of a record has its traceback, if there is one.
+
+    :return: (records that the root logger got, records that a handler of the logger of connections got)
+    """
+    logger = logging.getLogger(CONNECTION_LOGGER)
+    root = logging.getLogger()
+    level = logger.level
+    handlers = Records(), Records()
+    logger.setLevel(logging.WARNING)
+    root.addHandler(handlers[0])
+    logger.addHandler(handlers[1])
+
+    yield handlers
+
+    root.removeHandler(handlers[0])
+    logger.removeHandler(handlers[1])
+    logger.setLevel(level)
+
+
+@pytest.mark.parametrize('head', [
+    pytest.param(b'Content-Type: application/json\r\nX-Broken header line\r\n', id='line without a colon'),
+    pytest.param(b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n', id='status line twice'),
+    pytest.param(b'Content-Type : application/json\r\n', id='space before the colon'),
+])
+def test_token_is_masked_in_the_warning_of_urllib3_about_headers(
+        make_requests, real_network, raw_server, warnings_log, capsys, head
+):
+    """
+    Real requests and urllib3: the answer has a header that cannot be parsed. urllib3 then writes the whole
+    url of the request, which has the token, in a WARNING record. No DEBUG level is needed to see it, and
+    it is a record of another logger than the one of the requests. post() itself takes the answer as it is.
+    """
+    body = b'{"ok":true,"result":{}}'
+    server = raw_server(b'HTTP/1.1 200 OK\r\n' + head + b'Content-Length: %d\r\n\r\n' % len(body) + body)
+    tg = make_requests(timeout=(5, 5), api_host=f"http://127.0.0.1:{server.port}")
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert sent_fields(server) == [MESSAGE]
+    assert output_lines(capsys) == []
+    warning = f"{CONNECTION_LOGGER}: Failed to parse headers (url=http://127.0.0.1:{server.port}/bot***/sendMessage): "
+    for handler in warnings_log:
+        assert [text for text in handler.texts if text.startswith(warning)], handler.texts
+        for form in (TOKEN, quote(TOKEN, safe=''), TOKEN.partition(':')[2]):
             assert not any(form in text for text in handler.texts), handler.texts
 
 
@@ -6172,14 +6568,15 @@ def test_filter_never_raises(make_requests, message, args):
     assert record.msg is message and record.args is args
 
 
-def test_one_filter_serves_every_object_of_the_process(make_requests):
-    assert token_filters() == []  # the conftest takes it off between the tests
+@pytest.mark.parametrize('name', FILTERED_LOGGERS)
+def test_one_filter_serves_every_object_of_the_process(make_requests, name):
+    assert token_filters(name) == []  # the conftest takes it off between the tests
 
     first = make_requests()
     make_requests(token='987654321:OTHER-token_secret')
     make_requests(token=TOKEN)
 
-    assert token_filters() == [tr_module._TOKEN_FILTER]
+    assert token_filters(name) == [tr_module._TOKEN_FILTER]
     record = log_record('%s and %s', f"/bot{TOKEN}/getMe", '/bot987654321:OTHER-token_secret/getMe')
     tr_module._TOKEN_FILTER.filter(record)
     assert record.getMessage() == '/bot***/getMe and /bot***/getMe'
@@ -6292,40 +6689,42 @@ def test_token_that_the_filter_cannot_take_does_not_stop_the_creation_of_the_obj
     assert tr_module._TOKEN_FILTER._masks == ()
 
 
-def test_clear_forgets_the_tokens_and_takes_the_filter_off_the_logger(make_requests):
+@pytest.mark.parametrize('name', FILTERED_LOGGERS)
+def test_clear_forgets_the_tokens_and_takes_the_filter_off_the_logger(make_requests, name):
     make_requests()
     record = log_record('POST %s', f"/bot{TOKEN}/getMe")
 
     tr_module._TOKEN_FILTER.clear()
     tr_module._TOKEN_FILTER.filter(record)
 
-    assert token_filters() == []
+    assert token_filters(name) == []
     assert record.getMessage() == f"POST /bot{TOKEN}/getMe"
 
     make_requests()  # the next object puts it back
 
-    assert token_filters() == [tr_module._TOKEN_FILTER]
+    assert token_filters(name) == [tr_module._TOKEN_FILTER]
 
 
-def test_filter_taken_off_the_logger_is_put_back_for_a_token_it_knows(make_requests, fake_post):
+@pytest.mark.parametrize('name', FILTERED_LOGGERS)
+def test_filter_taken_off_the_logger_is_put_back_for_a_token_it_knows(make_requests, fake_post, name):
     """
     A program that sets up its logging anew may take the filters off a logger. The filter still knows
     the token then, and the next object and the next post() must put it back on the logger.
     """
     fake_post(response(200))
-    logger = logging.getLogger(URLLIB3_LOGGER)
+    logger = logging.getLogger(name)
     tg = make_requests()
 
     logger.removeFilter(tr_module._TOKEN_FILTER)
-    assert token_filters() == []
+    assert token_filters(name) == []
     make_requests()
 
-    assert token_filters() == [tr_module._TOKEN_FILTER]
+    assert token_filters(name) == [tr_module._TOKEN_FILTER]
 
     logger.removeFilter(tr_module._TOKEN_FILTER)
     assert tg.post('sendMessage', data=MESSAGE) is True
 
-    assert token_filters() == [tr_module._TOKEN_FILTER]
+    assert token_filters(name) == [tr_module._TOKEN_FILTER]
     record = log_record('POST %s', f"/bot{TOKEN}/sendMessage")
     tr_module._TOKEN_FILTER.filter(record)
     assert record.getMessage() == 'POST /bot***/sendMessage'

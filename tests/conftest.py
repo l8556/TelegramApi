@@ -43,7 +43,7 @@ def default_log_output(monkeypatch):
 @pytest.fixture(autouse=True)
 def no_token_filter_left():
     """
-    Takes the filter of tokens off the logger of urllib3 and empties it, before and after every test:
+    Takes the filter of tokens off the loggers of urllib3 and empties it, before and after every test:
     the filter and its tokens are kept for the whole process.
     """
     request_module._TOKEN_FILTER.clear()
