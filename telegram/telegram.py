@@ -151,7 +151,7 @@ class Telegram:
 
         :param document_paths: Paths to the media files to send: a list or any other iterable of str, bytes or
             os.PathLike. One path is one file. Without paths, and when no file can be sent, the message
-            'No files to send.' is sent instead, with the caption.
+            'No files to send.' is sent instead, with the caption, and printed to standard output.
         :param caption: Caption for the media group: it is put on the last file of every chunk.
             Default is None: no caption. A value that is not a str is converted to one. A caption longer than
             Config.MAX_CAPTCHA_LENGTH is cut to it and sent as plain text, and the whole caption is sent as

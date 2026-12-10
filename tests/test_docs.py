@@ -6,6 +6,7 @@ parameters is the signature of Telegram, its examples compile and import only wh
 import ast
 import importlib
 import inspect
+import json
 import re
 import tempfile
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 
 import telegram
 from conftest import TOKEN, CHAT_ID
-from telegram import Config, Telegram, set_log_handler
+from telegram import Config, Proxy, ProxyFile, Telegram, set_log_handler
 
 request_module = importlib.import_module('telegram.Send.tools.telegram_request')
 media_group_module = importlib.import_module('telegram.Send.MediaGroup')
@@ -22,7 +23,28 @@ media_group_module = importlib.import_module('telegram.Send.MediaGroup')
 README = (Path(__file__).resolve().parent.parent / 'README.md').read_text(encoding='utf-8')
 # The README as one line: a sentence is found wherever its lines are broken
 TEXT = ' '.join(README.split())
-PYTHON_BLOCKS = re.findall(r'^```python\n(.*?)^```$', README, flags=re.DOTALL | re.MULTILINE)
+# The names that the fence of a python example can have: GitHub shows a block with any of them as python
+PYTHON_FENCES = ('python', 'py', 'python3')
+
+
+def get_code_blocks(text: str) -> list:
+    """
+    Returns the fenced code blocks of a Markdown text as (language, code). The language is the first word
+    after the opening fence, in lower case: an empty string when the fence has none.
+    """
+    blocks = re.findall(r'^```([^\n]*)\n(.*?)^```$', text, flags=re.DOTALL | re.MULTILINE)
+    return [(' '.join(info.split()[:1]).lower(), code) for info, code in blocks]
+
+
+def get_python_blocks(text: str) -> list:
+    """
+    Returns the code of the python examples of a Markdown text: of every block fenced as python, py or python3.
+    """
+    return [code for language, code in get_code_blocks(text) if language in PYTHON_FENCES]
+
+
+CODE_BLOCKS = get_code_blocks(README)
+PYTHON_BLOCKS = get_python_blocks(README)
 PARAMETERS = inspect.signature(Telegram.__init__).parameters
 CONNECT_TIMEOUT, READ_TIMEOUT = Config.REQUEST_TIMEOUT
 MAX_LINE_LENGTH = 80  # The default of the line length rule of markdownlint, MD013
@@ -43,6 +65,31 @@ def get_parameters_block() -> str:
 
 def test_readme_has_python_examples():
     assert len(PYTHON_BLOCKS) >= 6
+
+
+EXAMPLE = 'from telegram import NoSuchName\n\nNoSuchName()\n'
+
+
+@pytest.mark.parametrize('fence', ['python', 'py', 'python3', 'Python', 'python title="send.py"'])
+def test_python_example_is_found_under_any_name_of_its_fence(fence):
+    """
+    GitHub shows a block fenced as py or python3 like one fenced as python. An example that is not found
+    is not compiled and its imports are not checked, and no test fails.
+    """
+    text = f"# Title\n\n```bash\nuv sync\n```\n\nText:\n\n```{fence}\n{EXAMPLE}```\n\n```json\n{{}}\n```\n"
+
+    assert get_python_blocks(text) == [EXAMPLE]
+
+
+def test_readme_has_no_code_block_that_the_checks_of_the_examples_do_not_know():
+    """
+    A code block of another kind than the ones named here has to be looked at: it may be a python example
+    under a name that get_python_blocks does not know, or without a name.
+    """
+    fences = [line for line in README.splitlines() if line.lstrip().startswith(('```', '~~~'))]
+
+    assert sorted({language for language, _ in CODE_BLOCKS} - set(PYTHON_FENCES) - {'bash', 'json'}) == []
+    assert len(fences) == 2 * len(CODE_BLOCKS), 'a fence of the README is not the start or the end of a block'
 
 
 @pytest.mark.parametrize('number', range(len(PYTHON_BLOCKS)))
@@ -170,6 +217,56 @@ def test_readme_quotes_the_line_of_a_skipped_file(tmp_path):
     assert '`|WARNING| File skipped: <path>: <reason>`' in TEXT
 
 
+@pytest.mark.parametrize('names', [[], ['missing.txt']], ids=['no paths', 'no file that can be sent'])
+def test_readme_tells_what_is_printed_whatever_the_log_handler_is(tmp_path, monkeypatch, capsys, names):
+    """
+    A handler that drops the lines does not make the package silent. The echo of a message does not go
+    through the handler, and a media group without a file to send echoes its message.
+    """
+    sent = []
+
+    def post(self, mode, data=None, **kwargs):
+        sent.append((mode, data['text']))
+        return True
+
+    monkeypatch.setattr(request_module.TelegramRequests, 'post', post)
+    set_log_handler(lambda line: None)
+    tg = Telegram(token=TOKEN, chat_id=CHAT_ID, tmp_dir=str(tmp_path))
+
+    assert tg.send_message('started', out_msg=True) is True
+    # A file that was skipped makes the result False, also when the message was delivered
+    assert tg.send_media_group([tmp_path / name for name in names], caption='nightly') is (not names)
+
+    assert sent == [('sendMessage', 'started'), ('sendMessage', 'No files to send. nightly')]
+    assert capsys.readouterr().out == 'started\nNo files to send. nightly\n'
+    assert '# no output' not in TEXT
+    assert "set_log_handler(lambda line: None) # the lines are dropped" in TEXT
+    assert (
+        'The text that `send_message(..., out_msg=True)` prints is not one of these lines: it always goes '
+        'to stdout. So does the message `No files to send.` of `send_media_group` (see "Files"): '
+        'it is printed as well as sent.'
+    ) in TEXT
+
+
+@pytest.mark.parametrize('owner, sentence', [
+    (
+        Telegram.send_media_group,
+        "the message 'No files to send.' is sent instead, with the caption, and printed to standard output."
+    ),
+    (
+        media_group_module.MediaGroup.send,
+        'a message that there are no files is sent instead, with the caption, and printed to standard output.'
+    ),
+    (
+        set_log_handler,
+        'The echo of a message (out_msg=True) is not a line of the package and is still printed. So is the message '
+        'that a media group sends when it has no files to send'
+    ),
+], ids=['Telegram.send_media_group', 'MediaGroup.send', 'set_log_handler'])
+def test_docstring_tells_that_the_message_of_a_media_group_without_files_is_printed(owner, sentence):
+    assert sentence in ' '.join(owner.__doc__.split())
+
+
 def test_readme_names_the_media_types_that_a_media_group_takes():
     media_types = importlib.import_module('telegram.Send.MediaGroup').MediaGroup.MEDIA_TYPES
     sentence = re.search(r'`send_media_group` takes the media types (.+?) \(the default\)', TEXT).group(1)
@@ -228,6 +325,31 @@ def test_readme_tells_that_the_proxy_check_of_a_send_is_not_a_part_of_max_send_t
     assert (
         '`max_send_time` limits the send itself: the check of a proxy that did not answer before '
         '(see "Proxy Configuration") comes before the send and is not counted either.'
+    ) in TEXT
+
+
+def test_readme_tells_what_a_proxy_object_does_with_a_password_without_a_login(tmp_path):
+    """
+    A proxy.json with a password and no login is not used. A Proxy object with the same values is used,
+    without credentials: the README must not say that the two are taken in the same way.
+    """
+    values = {'login': '', 'password': 'secretpass', 'ip': '10.0.0.1', 'port': '3128'}
+    path = tmp_path / 'proxy.json'
+    path.write_text(json.dumps(values), encoding='utf-8')
+    lines = []
+    set_log_handler(lines.append)
+    section = TEXT[TEXT.index('### Proxy Configuration'):TEXT.index('### Timeouts and retries')]
+
+    assert ProxyFile(str(path)).get_proxy() is None
+    assert lines == [f"|WARNING| Proxy configuration file {path} is not used: empty parameters: login"]
+    assert Proxy(**values).urls == {'http': 'http://10.0.0.1:3128', 'https': 'http://10.0.0.1:3128'}
+    assert Proxy(None, None, '10.0.0.1', '3128').urls == Proxy(**values).urls
+    assert Proxy('user', '', '10.0.0.1', '3128').urls['https'] == 'http://user:@10.0.0.1:3128'
+    assert 'in the same way' not in section
+    assert (
+        '`Proxy` takes an empty or `None` login too: its url then has no credentials. '
+        'A password without a login is not refused there, unlike in the file: it is not sent. '
+        'A login may have an empty password.'
     ) in TEXT
 
 

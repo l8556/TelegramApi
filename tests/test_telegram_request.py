@@ -5636,18 +5636,57 @@ def in_parts(*parts, gap: float = 0.05):
     return _answer
 
 
-def stalled(start: bytes):
+def stalled(start: bytes, sent=None):
     """
     A behaviour of RawServer: the start of an answer is sent and then nothing, until the client closes
     the connection (5 s at most).
+
+    :param sent: Called when the start has been sent (see answer_gate).
     """
     def _answer(connection):
         connection.sendall(start)
+        if sent is not None:
+            sent()
         connection.settimeout(5)
         with contextlib.suppress(OSError):
             connection.recv(1)
 
     return _answer
+
+
+def delayed(seconds: float, behaviour):
+    """
+    A behaviour of RawServer: another behaviour that begins after a real pause, like the answer of a server
+    thread that gets the processor late on a busy machine.
+    """
+    def _answer(connection):
+        threading.Event().wait(seconds)
+        behaviour(connection)
+
+    return _answer
+
+
+@pytest.fixture
+def answer_gate(monkeypatch):
+    """
+    Holds the client of a real request back until the server thread has sent the start of its answer:
+    only then the client begins to wait for the status line. A short read timeout then measures the silence
+    inside an answer and not how soon the server thread gets the processor, so a test with such a timeout
+    does not fail on a busy machine.
+
+    :return: `sent`: the server calls it when the start of an answer has been sent. `waits`: for every
+        request, whether the client got this signal (it waits 10 s for it at most).
+    """
+    signals = threading.Semaphore(0)
+    gate = SimpleNamespace(sent=signals.release, waits=[])
+    real_getresponse = http.client.HTTPConnection.getresponse
+
+    def getresponse(connection, *args, **kwargs):
+        gate.waits.append(signals.acquire(timeout=10))
+        return real_getresponse(connection, *args, **kwargs)
+
+    monkeypatch.setattr(http.client.HTTPConnection, 'getresponse', getresponse)
+    return gate
 
 
 @pytest.mark.parametrize('parts, expected', [
@@ -5784,21 +5823,36 @@ def test_real_body_that_never_ends_is_stopped_by_max_send_time(
     ), lines
 
 
-@pytest.mark.parametrize('status, expected, requests_made, lines', [
-    pytest.param(b'200 OK', True, 1, [], id='200'),
-    pytest.param(b'502 Bad Gateway', True, 2, [
-        "|WARNING| Attempt 1/10 to send 'sendMessage' failed: HTTP 502: "
-        "the body of the answer was not read (ReadTimeoutError)"
-    ], id='502'),
+BODY_OF_502_NOT_READ = (
+    "|WARNING| Attempt 1/10 to send 'sendMessage' failed: HTTP 502: "
+    "the body of the answer was not read (ReadTimeoutError)"
+)
+
+
+@pytest.mark.parametrize('status, expected, requests_made, lines, seconds_late', [
+    pytest.param(b'200 OK', True, 1, [], 0, id='200'),
+    pytest.param(b'502 Bad Gateway', True, 2, [BODY_OF_502_NOT_READ], 0, id='502'),
+    pytest.param(b'502 Bad Gateway', True, 2, [BODY_OF_502_NOT_READ], 0.3, id='502, server thread is late'),
 ])
 def test_real_body_that_stops_arriving_is_left_after_the_read_timeout(
-        make_requests, real_network, raw_server, capsys, status, expected, requests_made, lines
+        make_requests, real_network, raw_server, answer_gate, capsys, status, expected, requests_made, lines,
+        seconds_late
 ):
     """
     Real requests and urllib3: the headers and the start of the body come, then nothing. The read timeout
     of 0.2 s ends the wait.
+
+    The timeout is a real one and counts for the status line too, so the client is held back until the start
+    of an answer has been sent (see answer_gate): the test must not need a server thread that answers within
+    0.2 s. In the last case the server thread begins every answer later than that, and nothing changes.
     """
-    server = raw_server(stalled(CUT_ANSWER % status), OK_ANSWER)
+    def _ok(connection):
+        connection.sendall(OK_ANSWER)
+        answer_gate.sent()
+
+    server = raw_server(
+        delayed(seconds_late, stalled(CUT_ANSWER % status, sent=answer_gate.sent)), delayed(seconds_late, _ok)
+    )
     tg = make_requests(timeout=(5, 0.2))
     tg.tg_host = f"http://127.0.0.1:{server.port}"
 
@@ -5806,6 +5860,7 @@ def test_real_body_that_stops_arriving_is_left_after_the_read_timeout(
 
     assert sent_fields(server) == [MESSAGE] * requests_made
     assert output_lines(capsys) == lines
+    assert answer_gate.waits == [True] * requests_made
 
 
 def test_real_socket_of_the_answer_gets_the_time_left_as_its_timeout(

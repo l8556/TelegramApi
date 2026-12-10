@@ -9,8 +9,21 @@ from pathlib import Path
 import pytest
 
 GITHUB_DIR = Path(__file__).resolve().parent.parent / '.github'
-WORKFLOWS = sorted(path.name for path in (GITHUB_DIR / 'workflows').glob('*.yml'))
 MAX_LINE_LENGTH = 80  # The default of the line-length rule of yamllint, which fails the Yamllint job
+WORKFLOW_SUFFIXES = ('.yml', '.yaml')  # GitHub runs the files of .github/workflows with either extension
+
+
+def get_workflows(directory: Path) -> list:
+    """
+    Returns the names of the workflow files of a directory, sorted: its files with the extension .yml
+    or .yaml, written in letters of any case.
+    """
+    return sorted(
+        path.name for path in directory.iterdir() if path.is_file() and path.suffix.lower() in WORKFLOW_SUFFIXES
+    )
+
+
+WORKFLOWS = get_workflows(GITHUB_DIR / 'workflows')
 
 
 def read(*names: str) -> str:
@@ -37,6 +50,20 @@ def get_updates() -> dict:
 
 def test_workflows_are_the_three_known_ones():
     assert WORKFLOWS == ['json-lint.yml', 'linting.yml', 'tests.yml']
+
+
+@pytest.mark.parametrize('name', ['release.yaml', 'release.yml', 'RELEASE.YAML', 'Release.Yml'])
+def test_workflow_file_with_either_extension_is_seen(tmp_path, name):
+    """
+    GitHub runs the files of .github/workflows that end with .yml or with .yaml. A workflow that the checks
+    of this module do not see is not checked at all, and is not counted with the known ones.
+    The case of the extension is not looked at: a file that may be a workflow is better seen than missed.
+    """
+    for file_name in ('tests.yml', name, 'README.md', 'yml', 'notes.yml.txt'):
+        (tmp_path / file_name).write_text('name: Release\n', encoding='utf-8')
+    (tmp_path / 'actions.yaml').mkdir()
+
+    assert get_workflows(tmp_path) == sorted([name, 'tests.yml'])
 
 
 @pytest.mark.parametrize('name', WORKFLOWS)

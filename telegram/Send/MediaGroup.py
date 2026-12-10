@@ -81,7 +81,7 @@ class MediaGroup(Send):
 
         :param document_paths: Paths to the files to be sent: a list or any other iterable of str, bytes or
             os.PathLike. One path is one file. Without paths, and when no file can be sent, a message that
-            there are no files is sent instead, with the caption.
+            there are no files is sent instead, with the caption, and printed to standard output.
         :param caption: The caption for the media group. Default is None: no caption. Bytes are decoded as
             UTF-8, any other value that is not a str is converted to one.
         :param media_type: The type of media: 'photo', 'video', 'audio' or 'document'. Default is 'document'.

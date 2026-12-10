@@ -21,9 +21,6 @@ class Config:
     DEFAULT_PARSE_MOD: str = 'Markdown'
     # The files of one media group request: Telegram takes at most 10
     MAX_MEDIA_GROUP_LENGTH: int = 10
-    # The files of one media group request take at most this many bytes together: Telegram refuses a request
-    # over 50 MB. A file bigger than that is sent alone.
-    MAX_MEDIA_GROUP_SIZE: int = 45_000_000
     # (connect, read) timeouts of one request, in seconds. Files are uploaded in 16 KB blocks and the connect
     # timeout limits each block: an upload without progress for that long is aborted.
     REQUEST_TIMEOUT: tuple = (30, 180)
@@ -34,6 +31,12 @@ class Config:
     # first, is not a part of it: the limit starts after the check.
     MAX_SEND_TIME: int = 600
     PROXY_CHECK_TIMEOUT: tuple = (10, 10) # (connect, read) timeouts of the proxy check, in seconds
+    # The values below were added later. A new value goes to the end: the order of the values is the order
+    # of the positional arguments of Config(...).
+
     # A proxy that failed its check is not checked again for this many seconds: requests go without it meanwhile.
     # A proxy that passed the check is not checked again at all.
     PROXY_RECHECK_TIME: int = 60
+    # The files of one media group request take at most this many bytes together: Telegram refuses a request
+    # over 50 MB. A file bigger than that is sent alone.
+    MAX_MEDIA_GROUP_SIZE: int = 45_000_000

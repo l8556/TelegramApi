@@ -7,6 +7,7 @@ Everything works inside tmp_path; archives are checked with zipfile.
 The File helpers print through telegram.utils.log.log: the lines of compress and the 'Deleted' line go to
 standard output, the warnings of delete to standard error. They are read with capsys.
 """
+import dataclasses
 import importlib
 import inspect
 import json
@@ -691,6 +692,40 @@ def test_names_can_be_imported_from_the_package():
 def test_config_value(name, value):
     assert getattr(Config, name) == value
     assert getattr(Config(), name) == value
+
+
+# The values that Config had before MAX_MEDIA_GROUP_SIZE and PROXY_RECHECK_TIME were added, in their order
+OLD_CONFIG_FIELDS = (
+    'API_HOST', 'MAX_DOCUMENT_SIZE', 'MAX_CAPTCHA_LENGTH', 'MAX_MESSAGE_LENGTH', 'DEFAULT_PARSE_MOD',
+    'MAX_MEDIA_GROUP_LENGTH', 'REQUEST_TIMEOUT', 'MAX_SEND_TIME', 'PROXY_CHECK_TIMEOUT',
+)
+
+
+def test_config_keeps_the_positional_order_of_its_old_values():
+    """
+    Config is a dataclass: the order of its fields is the order of the arguments of Config(...).
+    A new value is added after the old ones, so that a positional call sets what it set before.
+    """
+    names = tuple(field.name for field in dataclasses.fields(Config))
+    values = tuple('value of {}'.format(name) for name in OLD_CONFIG_FIELDS)
+
+    config = Config(*values)
+
+    assert names[:len(OLD_CONFIG_FIELDS)] == OLD_CONFIG_FIELDS
+    assert tuple(getattr(config, name) for name in OLD_CONFIG_FIELDS) == values
+    assert {'MAX_MEDIA_GROUP_SIZE', 'PROXY_RECHECK_TIME'} <= set(names[len(OLD_CONFIG_FIELDS):])
+    assert (config.MAX_MEDIA_GROUP_SIZE, config.PROXY_RECHECK_TIME) == (45000000, 60)
+
+
+def test_config_called_with_the_timeouts_in_their_old_place_sets_the_timeouts():
+    """
+    MAX_MEDIA_GROUP_SIZE stood before REQUEST_TIMEOUT: the seventh positional value, which was the timeouts
+    of a request, became the size limit of a media group.
+    """
+    config = Config('https://x', 50000000, 1000, 4096, 'Markdown', 10, (5, 6))
+
+    assert config.REQUEST_TIMEOUT == (5, 6)
+    assert config.MAX_MEDIA_GROUP_SIZE == 45000000
 
 
 PACKAGE_DIR = os.path.dirname(telegram.__file__)

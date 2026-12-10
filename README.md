@@ -117,12 +117,14 @@ import logging
 from telegram import set_log_handler
 
 set_log_handler(logging.getLogger('telegram').warning)  # to a log
-set_log_handler(lambda line: None)  # no output
+set_log_handler(lambda line: None)  # the lines are dropped
 set_log_handler(None)  # stdout again
 ```
 
 The text that `send_message(..., out_msg=True)` prints
 is not one of these lines: it always goes to stdout.
+So does the message `No files to send.` of `send_media_group`
+(see "Files"): it is printed as well as sent.
 
 ### Markdown and plain text
 
@@ -232,7 +234,10 @@ is empty. What the file means with empty values:
 - anything else (no `ip` or no `port`, a password without a login):
   the file is not used, and one line names it and the empty parameters.
 
-`Proxy` takes an empty or `None` login and password in the same way.
+`Proxy` takes an empty or `None` login too:
+its url then has no credentials.
+A password without a login is not refused there, unlike in the file:
+it is not sent. A login may have an empty password.
 
 A file that cannot be read or is not a JSON object is not used either,
 with one line. A `proxy_file` that does not exist is reported

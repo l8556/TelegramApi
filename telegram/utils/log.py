@@ -24,9 +24,10 @@ def set_log_handler(handler: Optional[Callable[[str], object]]) -> None:
     Sets where the lines of the package go, for the whole process.
 
     With a handler set, log() gives every line to it instead of printing it: for example
-    logging.getLogger('telegram').warning to write the lines into a log, or `lambda line: None` to keep
-    the output clean. An exception of the handler is swallowed and its line is lost: it is not printed instead.
-    The echo of a message (out_msg=True) is not a line of the package and is still printed.
+    logging.getLogger('telegram').warning to write the lines into a log, or `lambda line: None` to drop
+    them. An exception of the handler is swallowed and its line is lost: it is not printed instead.
+    The echo of a message (out_msg=True) is not a line of the package and is still printed. So is the message
+    that a media group sends when it has no files to send: it is always sent with its echo.
 
     :param handler: A callable that takes the line as a str, or None for the default output.
     :raises TypeError: If the handler is neither a callable nor None.
