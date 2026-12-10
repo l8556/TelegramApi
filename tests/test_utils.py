@@ -767,3 +767,171 @@ def test_file_lines_have_their_styles(tmp_path, monkeypatch):
         ('DELETE WARNING', {'style': 'bold red', 'stderr': True}),
         ('DELETE ERROR', {'stderr': True}),
     ]
+
+
+# ---------------------------------------------------------------- File.delete: stars after what is not a name
+
+@pytest.fixture
+def deletions(monkeypatch):
+    """
+    Replaces the calls File deletes with by a recorder and returns the list of the paths they were given.
+    Nothing is deleted: a test of a path that must be kept fails without any loss when the code is wrong.
+    """
+    asked = []
+    monkeypatch.setattr(file_module, 'rmtree', lambda path, ignore_errors=False: asked.append(path))
+    monkeypatch.setattr(file_module.os, 'remove', lambda path: asked.append(path))
+    return asked
+
+
+def tree(root):
+    """
+    Everything under root, as sorted relative paths.
+    """
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob('*'))
+
+
+@pytest.mark.parametrize('tail', [
+    os.sep + '.*', '/.*', os.sep + '.**', os.sep + 'sub' + os.sep + '.*', os.sep + 'sub' + os.sep + '..*',
+], ids=['dot', 'dot-after-slash', 'dot-and-two-stars', 'dot-of-subdir', 'two-dots-of-subdir'])
+def test_delete_with_star_after_dot_or_two_dots_deletes_nothing(tmp_path, capsys, deletions, tail):
+    """
+    Without its stars 'dir/.*' is 'dir/.', the directory itself, and 'dir/sub/..*' is the parent of sub.
+    Neither is a name that the stars follow, so nothing is deleted.
+    """
+    src = make_tree(tmp_path / 'logs')
+    make_file(src / '.hidden')
+    before = tree(tmp_path)
+
+    File.delete(str(src) + tail, stdout=True, stderr=True)
+
+    assert deletions == []
+    assert tree(tmp_path) == before
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == '|DELETE WARNING| File not exist: {}\n'.format((str(src) + tail).rstrip('*'))
+
+
+@pytest.mark.parametrize('path, cwd', [
+    ('.*', 'logs'), ('..*', 'logs/sub'), ('./.*', 'logs'), ('sub/..*', 'logs'), ('../.*', 'logs/sub'),
+], ids=['dot', 'two-dots', 'dot-of-dot', 'two-dots-of-subdir', 'dot-of-parent'])
+def test_delete_with_star_after_dot_keeps_the_current_dir_and_its_parent(
+        tmp_path, monkeypatch, capsys, deletions, path, cwd
+):
+    """
+    '.*' in the current directory was the current directory with everything in it, and '..*' its parent.
+    """
+    make_tree(tmp_path / 'logs')
+    before = tree(tmp_path)
+    monkeypatch.chdir(tmp_path / cwd)
+
+    File.delete(path, stdout=True, stderr=True)
+
+    assert deletions == []
+    assert tree(tmp_path) == before
+    captured = capsys.readouterr()
+    assert (captured.out, captured.err) == ('', '|DELETE WARNING| File not exist: {}\n'.format(path.rstrip('*')))
+
+
+@pytest.mark.parametrize('tail', [
+    '.*', '..*', ' *', os.sep + '...*', os.sep + ' *',
+], ids=['dot', 'two-dots', 'space', 'three-dots-inside', 'space-inside'])
+def test_delete_with_star_after_another_spelling_of_a_dir_deletes_nothing(tmp_path, capsys, deletions, tail):
+    """
+    Windows drops the dots and the spaces at the end of a name: 'logs.' and 'logs/...' are the directory logs there.
+    'logs.*' is not the directory, so nothing is deleted. On other systems there is no such path at all.
+    """
+    src = make_tree(tmp_path / 'logs')
+    make_file(tmp_path / 'logs.txt')
+    before = tree(tmp_path)
+
+    File.delete(str(src) + tail, stdout=True, stderr=True)
+
+    assert deletions == []
+    assert tree(tmp_path) == before
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err == '|DELETE WARNING| File not exist: {}\n'.format((str(src) + tail).rstrip('*'))
+
+
+def test_delete_with_star_after_a_drive_keeps_the_current_dir(tmp_path, monkeypatch, capsys, deletions):
+    """
+    On Windows 'C:' is the current directory of the drive C. Where paths have no drive the path is a lone star.
+    """
+    src = make_tree(tmp_path / 'logs')
+    before = tree(tmp_path)
+    monkeypatch.chdir(src)
+    drive = os.path.splitdrive(os.getcwd())[0]
+    drive = drive if drive.endswith(':') else ''  # Not the name of a network share
+
+    File.delete(drive + '*', stdout=True, stderr=True)
+
+    assert deletions == []
+    assert tree(tmp_path) == before
+    captured = capsys.readouterr()
+    assert captured.out == ''
+    assert captured.err.strip() == ('|DELETE WARNING| File not exist: ' + drive).strip()
+
+
+@pytest.mark.parametrize('name', ['.cache', '..data', 'logs.d'], ids=['hidden', 'two-dots', 'dot-inside'])
+def test_delete_dir_with_dots_in_its_name_and_star_after_it_removes_the_dir(tmp_path, deletions, name):
+    """
+    A name that starts with a dot, or has one inside, is a name: the star after it still means the directory.
+    """
+    src = tmp_path / 'logs' / name
+    make_file(src / 'a.txt')
+
+    File.delete(str(src) + '*')
+
+    assert deletions == [str(src)]
+
+
+def test_delete_hidden_file_given_with_trailing_star_removes_the_file(tmp_path, deletions):
+    src = make_file(tmp_path / 'logs' / '.hidden')
+
+    File.delete(str(src) + '*')
+
+    assert deletions == [str(src)]
+
+
+def test_delete_relative_dir_with_star_right_after_its_name_removes_the_dir(tmp_path, monkeypatch, deletions):
+    make_tree(tmp_path / 'logs')
+    monkeypatch.chdir(tmp_path / 'logs')
+
+    File.delete('sub*')
+
+    assert deletions == ['sub']
+
+
+def test_delete_with_star_after_separator_that_follows_a_dot_removes_the_files_of_the_dir(tmp_path, deletions):
+    """
+    'dir/./*' is 'dir/*': the star follows a separator, so it means what is inside the directory.
+    """
+    src = make_tree(tmp_path / 'logs')
+    inside = str(src) + os.sep + '.' + os.sep
+
+    File.delete(inside + '*')
+
+    assert sorted(deletions) == [inside + 'a.txt', inside + 'sub']
+
+
+# ---------------------------------------------------------------- File.compress with delete: names with a star
+
+@pytest.mark.parametrize('name', ['*', 'logs.zip*'], ids=['star', 'archive-and-star'])
+def test_compress_dir_with_delete_takes_a_star_in_a_name_as_a_part_of_the_name(tmp_path, monkeypatch, deletions, name):
+    """
+    A file named '*' was taken for everything in the directory, and one named 'logs.zip*' for the archive,
+    which is still open then. Such a name cannot be created on Windows, so the listing of the directory is given
+    one here: there is no file with it, and nothing but the files that were compressed is asked to be deleted.
+    """
+    src = make_tree(tmp_path / 'logs')
+    real_listdir = os.listdir
+
+    def _listdir(path='.'):
+        return real_listdir(path) + ([name] if os.path.samefile(path, str(src)) else [])
+
+    monkeypatch.setattr(file_module.os, 'listdir', _listdir)
+
+    File.compress(str(src), delete=True)
+
+    assert sorted(deletions) == [str(src / 'a.txt'), str(src / 'sub')]
+    assert zip_names(src / 'logs.zip') == ['a.txt', 'sub/b.txt', 'sub/deep/c.txt']

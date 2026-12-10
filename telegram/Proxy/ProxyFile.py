@@ -38,14 +38,20 @@ class ProxyFile:
         Retrieves the path to the proxy configuration JSON file.
 
         If a specific path is provided and is a file, it is taken. Otherwise the default file is taken,
-        after a warning that names the path which was asked for.
+        after a warning that names the path which was asked for. A value that cannot be a path (on Windows,
+        bytes that are not UTF-8; an os.PathLike that gives neither a str nor bytes) is not a file:
+        the warning names it by its repr().
 
         :param path: Optional. Path to the JSON file containing proxy configurations.
         :return: Path to the proxy configuration file, or None if not found.
         """
-        path = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ''
+        try:
+            path = os.fsdecode(path) if isinstance(path, (str, bytes, os.PathLike)) else ''
+            is_file = bool(path) and isfile(path)
+        except (TypeError, ValueError):  # ValueError: UnicodeDecodeError
+            path, is_file = repr(path), False
 
-        if path and isfile(path):
+        if is_file:
             return path
 
         default_file = self._default_proxy_file if isfile(self._default_proxy_file) else None

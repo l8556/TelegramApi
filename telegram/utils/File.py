@@ -50,7 +50,9 @@ class File:
                         _zip.write(file, os.path.relpath(file, path), compress_type=compress_type)
 
                 if delete:
-                    File.delete([join(path, obj) for obj in os.listdir(path) if obj != os.path.basename(_archive_path)])
+                    for obj in os.listdir(path):
+                        if obj != os.path.basename(_archive_path):
+                            File._delete_object(join(path, obj))
 
             else:
                 log(f'|INFO| Compressing file: {path}', style='green')
@@ -64,6 +66,9 @@ class File:
 
         Stars at the end of a path are dropped. A directory given as 'dir/*' (the star after a path separator)
         is emptied and kept, a directory given in any other way is deleted with its contents.
+        With stars, a directory is deleted only if they follow its name ('dir*'). 'dir/.*', '.*' and '..*'
+        delete nothing: without the stars they are the directory itself, the current directory and its parent.
+        Neither does 'dir.*' on Windows, where 'dir.' is the directory dir.
 
         :param path: Path(s) to the file(s) or directory(ies) to delete. Can be a string, tuple, or list.
         :param stdout: If True, prints a message to standard output upon successful deletion. Default is False.
@@ -77,26 +82,50 @@ class File:
 
         for _path in [path] if isinstance(path, str) else path:
             object_path = _path.rstrip("*")
-            if not os.path.exists(object_path):
+            separators = tuple(separator for separator in (os.sep, os.altsep) if separator)
+            contents_only = isdir(object_path) and _path != object_path and object_path.endswith(separators)
+            # 'dir/.*' or '..*': the stars follow what is not the name of a directory, so there is nothing to delete
+            unnamed_dir = _path != object_path and not contents_only and File._is_unnamed_dir(object_path)
+
+            if unnamed_dir or not os.path.exists(object_path):
                 if stderr:
                     log(f"|DELETE WARNING| File not exist: {object_path}", style='bold red', stderr=True)
                 continue
 
-            separators = tuple(separator for separator in (os.sep, os.altsep) if separator)
-            contents_only = isdir(object_path) and _path != object_path and object_path.endswith(separators)
-
             if contents_only:
                 File._empty_dir(object_path)
-            elif isdir(object_path):
-                rmtree(object_path, ignore_errors=True)
             else:
-                os.remove(object_path)
+                File._delete_object(object_path)
 
             if File._exists(object_path, contents_only):
                 if stderr:
                     log(f"|DELETE WARNING| Is not deleted: {_path}", style='bold red', stderr=True)
             elif stdout:
                 log(f'|INFO| Deleted: {_path}', style='green')
+
+    @staticmethod
+    def _is_unnamed_dir(object_path: str) -> bool:
+        """
+        Tells whether the path is a directory and does not end with its name: 'dir/.' and '..', which are
+        the directory itself and its parent. On Windows also 'dir.' and 'dir/...', because the dots and
+        the spaces at the end of a name are dropped there, and 'C:', the current directory of the drive.
+
+        :param object_path: Path to the file or directory.
+        """
+        return isdir(object_path) and os.path.basename(object_path) != os.path.basename(os.path.abspath(object_path))
+
+    @staticmethod
+    def _delete_object(object_path: str) -> None:
+        """
+        Deletes a file, or a directory with its contents. The path is taken as it is: a star in it is
+        a part of the name. A path that does not exist is left alone.
+
+        :param object_path: Path to the file or directory.
+        """
+        if isdir(object_path):
+            rmtree(object_path, ignore_errors=True)
+        elif os.path.exists(object_path):
+            os.remove(object_path)
 
     @staticmethod
     def _empty_dir(dir_path: str) -> None:

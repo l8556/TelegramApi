@@ -338,6 +338,28 @@ def not_used(path, reason):
     return '|WARNING| Proxy configuration file {} is not used: {}'.format(path, reason)
 
 
+def not_utf8_path(directory):
+    """
+    A bytes path in the directory that is not UTF-8. No file has it.
+    """
+    return os.fsencode(str(directory / 'proxy')) + b'\xff\xfe.json'
+
+
+class FsPath(object):
+    """
+    An os.PathLike whose path is the value it was made with, whatever it is.
+    """
+
+    def __init__(self, value):
+        self.value = value
+
+    def __fspath__(self):
+        return self.value
+
+    def __repr__(self):
+        return 'FsPath({!r})'.format(self.value)
+
+
 def basic(login, password):
     return 'Basic ' + base64.b64encode('{}:{}'.format(login, password).encode('latin1')).decode('ascii')
 
@@ -599,6 +621,51 @@ def test_missing_path_object_is_named_in_the_warning(tmp_path, default_file, cap
 
     assert ProxyFile(missing)._proxy_file == str(default_file)
     assert lines(capsys) == [not_found(str(missing), str(default_file))]
+
+
+@pytest.mark.parametrize('convert', [bytes, FsPath], ids=['bytes', 'PathLike'])
+def test_bytes_path_that_is_not_utf8_is_reported_as_not_found(tmp_path, default_file, capsys, convert):
+    """
+    On Windows such bytes are not a path: os.fsdecode raised UnicodeDecodeError out of ProxyFile().
+    On other systems they are the path of a file that does not exist.
+    """
+    write_json(default_file, CONFIG)
+    path = convert(not_utf8_path(tmp_path))
+
+    for _ in range(2):
+        assert ProxyFile(path)._proxy_file == str(default_file)
+
+    out = lines(capsys)
+    assert len(out) == 1
+    assert out[0].startswith('|WARNING| Proxy configuration file not found: ')
+    assert 'fe.json' in out[0]
+    assert out[0].endswith('. The default file is used: {}'.format(default_file))
+
+
+def test_bytes_path_that_is_not_utf8_without_default_file_gives_none_and_warning(tmp_path, capsys):
+    proxy_file = ProxyFile(not_utf8_path(tmp_path))
+
+    assert proxy_file._proxy_file is None
+    assert proxy_file.get_configs() == {}
+    out = lines(capsys)
+    assert len(out) == 1
+    assert out[0].startswith('|WARNING| Proxy configuration file not found: ')
+    assert out[0].endswith('. No proxy is used.')
+
+
+@pytest.mark.parametrize('value', [1, None, 1.5, ['proxy.json']], ids=['int', 'None', 'float', 'list'])
+def test_path_object_that_gives_no_path_is_reported_as_not_found(default_file, capsys, value):
+    """
+    os.fsdecode raises TypeError for an os.PathLike whose __fspath__ returns neither a str nor bytes.
+    The object is named in the warning by its repr().
+    """
+    write_json(default_file, CONFIG)
+    path = FsPath(value)
+
+    for _ in range(2):
+        assert ProxyFile(path)._proxy_file == str(default_file)
+
+    assert lines(capsys) == [not_found(repr(path), str(default_file))]
 
 
 def test_missing_explicit_path_without_default_file_gives_none_and_warning(tmp_path, capsys):
@@ -1113,6 +1180,27 @@ def test_telegram_names_a_missing_proxy_file(real_wiring, tmp_path, default_file
 
     assert tg.requests.proxies == PROXIES
     assert lines(capsys) == [not_found(str(missing), str(default_file))]
+
+
+@pytest.mark.parametrize('make', [
+    not_utf8_path, lambda directory: FsPath(not_utf8_path(directory)), lambda directory: FsPath(1),
+], ids=['bytes', 'PathLike-with-bytes', 'PathLike-with-int'])
+def test_telegram_with_a_proxy_file_that_is_not_a_path_does_not_raise(
+        real_wiring, tmp_path, default_file, checker_post, capsys, make
+):
+    """
+    Bytes that are not UTF-8 cannot be made a path on Windows, and an os.PathLike can give something
+    that is not a path anywhere. Both are reported like a file that does not exist.
+    """
+    write_json(default_file, CONFIG)
+
+    tg = Telegram(TOKEN, CHAT_ID, proxy_file=make(tmp_path))
+
+    assert tg.requests.proxies == PROXIES
+    out = lines(capsys)
+    assert len(out) == 1
+    assert out[0].startswith('|WARNING| Proxy configuration file not found: ')
+    assert out[0].endswith('. The default file is used: {}'.format(default_file))
 
 
 def test_telegram_with_proxy_without_credentials(real_wiring, checker_post, capsys):
