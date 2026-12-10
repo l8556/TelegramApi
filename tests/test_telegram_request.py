@@ -6321,9 +6321,11 @@ def test_interrupt_during_the_proxy_recheck_reaches_the_caller(make_requests, fa
     assert post.calls == []
 
 
-def test_time_of_the_proxy_recheck_is_a_part_of_max_send_time(make_requests, fake_post, proxy_source, clock):
+def test_time_limit_of_a_send_starts_after_the_proxy_recheck(make_requests, fake_post, proxy_source, clock, capsys):
     """
-    The check of a proxy may wait for Config.PROXY_CHECK_TIMEOUT: the time limit of the post() starts before it.
+    The check of a proxy may wait for Config.PROXY_CHECK_TIMEOUT. It has its own timeouts and is made before
+    the time limit of the post() starts: the send has the whole of max_send_time, and the last line counts
+    the seconds of the send.
     """
     def connect_timeout(url, kwargs):
         clock.now += kwargs['timeout'][0]  # the connect takes all of its timeout
@@ -6336,19 +6338,74 @@ def test_time_of_the_proxy_recheck_is_a_part_of_max_send_time(make_requests, fak
 
     assert tg.post('sendMessage', data=MESSAGE) is False
 
-    assert [kwargs['timeout'] for _, kwargs in post.calls] == [(30, 80), (30, 45), (10, 10)]
-    assert clock.now - start == 100
+    assert [kwargs['timeout'] for _, kwargs in post.calls] == [(30, 100), (30, 65), (30, 30)]
+    assert clock.now - start == 20 + 100
+    assert output_lines(capsys)[-1].startswith('|WARNING| Telegram send failed after 3 attempts / 100 s: ')
 
 
-def test_proxy_recheck_that_takes_all_the_time_leaves_no_attempt(make_requests, fake_post, proxy_source, capsys):
-    proxy_source({}, duration=150)
+def test_proxy_recheck_that_takes_longer_than_max_send_time_leaves_the_send_its_whole_time(
+        make_requests, fake_post, proxy_source, capsys
+):
+    """
+    The proxy takes the connection and does not answer: its check ends later than max_send_time. The request
+    is made after it, with timeouts that are not cut and with a body that is not refused (the fake
+    requests.post reads the body, which hands out nothing after its deadline).
+    """
+    source = proxy_source({}, duration=150)
     post = fake_post(response(200))
-    tg = make_requests(max_send_time=100)
+    tg = make_requests(max_send_time=100, timeout=(30, 180))
 
-    assert tg.post('sendMessage', data=MESSAGE) is False
+    assert tg.post('sendMessage', data=MESSAGE) is True
 
-    assert post.calls == []
-    assert output_lines(capsys) == ['|WARNING| Telegram send failed after 0 attempts / 150 s: no attempts were made']
+    assert len(source.calls) == 2  # the constructor and the post()
+    assert [kwargs['timeout'] for _, kwargs in post.calls] == [(30, 100)]
+    assert post.sent[0].fields == MESSAGE
+    assert tg.last_error is None
+    assert output_lines(capsys) == []
+
+
+def test_upload_after_a_long_proxy_recheck_has_the_whole_of_max_send_time(
+        make_requests, fake_post, proxy_source, clock, capsys
+):
+    """
+    The check takes 150 s, the limit is 25 s. The three blocks leave 0, 10 and 20 s after the check:
+    the upload is not stopped.
+    """
+    proxy_source({}, duration=150)
+    post = fake_post(uploading(clock, 10))
+    data = {'chat_id': CHAT_ID, 'text': 'x' * 40000}
+
+    assert make_requests(max_send_time=25).post('sendMessage', data=data) is True
+
+    assert len(post.calls) == 1
+    assert 2 * BLOCK < len(post.sent[0].body) <= 3 * BLOCK
+    assert output_lines(capsys) == []
+
+
+def test_upload_after_a_proxy_recheck_is_stopped_when_max_send_time_has_passed_since_the_recheck(
+        make_requests, fake_post, proxy_source, clock, capsys
+):
+    """
+    The limit still holds for the send: the check takes 20 s, the blocks leave 0, 10, 20 and 30 s after it,
+    and 40 s after it the limit of 35 s has passed.
+    """
+    proxy_source({}, duration=20)
+    post = fake_post(uploading(clock, 10))
+    tg = make_requests(max_request_attempts=5, interval=1, max_send_time=35)
+    start = clock.now
+
+    assert tg.post('sendMessage', data={'chat_id': CHAT_ID, 'text': 'x' * 100000}) is False
+
+    assert len(post.calls) == 1
+    assert clock.now - start == 20 + 40
+    stopped = (
+        f"the upload was stopped by the time limit (max_send_time is 35 s) "
+        f"at 65,536 of {len(post.sent[0].body):,} bytes"
+    )
+    assert output_lines(capsys) == [
+        f"|WARNING| Attempt 1/5 to send 'sendMessage' failed: {stopped}",
+        f"|WARNING| Telegram send failed after 1 attempts / 40 s: {stopped}",
+    ]
 
 
 @pytest.mark.parametrize('case', ['no token', 'no chat id', 'body'])

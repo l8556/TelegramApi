@@ -237,10 +237,20 @@ If the proxy does not answer, one line says so
 and the requests are sent **without the proxy**.
 Every send then asks for the proxy again and uses it once it answers;
 a check that failed is repeated at most once in 60 seconds.
+The check is made before the send, with its own timeouts:
+its time is not a part of `max_send_time`.
 A proxy that has answered is not checked again in the process.
 
 Without a proxy of its own the library leaves the choice to `requests`,
 which uses the proxy variables of the environment, such as `HTTPS_PROXY`.
+
+A proxy is used for any `api_host`, with one exception.
+With an `api_host` on this machine (`localhost`, `127.x.x.x` or `::1`),
+such as a local Bot API server, `~/.telegram/proxy.json` is not used,
+also not in place of a `proxy_file` that does not exist:
+its proxy is there to reach Telegram.
+A `Proxy` object and an existing `proxy_file` are used
+for a local `api_host` too.
 
 ### Timeouts and retries
 
@@ -263,6 +273,7 @@ The limits are parameters of `Telegram`:
   after it was sent in full and no answer came. Default is `1`.
 - `api_host`: address of the Bot API server, for example of a local one:
   `'http://127.0.0.1:8081'`. Default is `'https://api.telegram.org'`.
+  For a local address see the end of "Proxy Configuration".
 
 ```python
 telegram = Telegram(timeout=(10, 60), max_send_time=120)
@@ -283,6 +294,9 @@ A big file on a slow connection needs a longer `max_send_time`.
 Outside these limits are the time the system takes to resolve
 the host name, the compression of a file,
 and an answer whose headers arrive byte by byte.
+`max_send_time` limits the send itself: the check of a proxy
+that did not answer before (see "Proxy Configuration")
+comes before the send and is not counted either.
 
 What is sent again:
 

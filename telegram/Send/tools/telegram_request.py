@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from http.client import HTTPException
+from ipaddress import ip_address, ip_network
 from os.path import basename
 from typing import Iterator, Optional, Tuple, Union
 from urllib.parse import quote, unquote
@@ -49,6 +50,9 @@ MIN_SECRET_LENGTH = 8
 # to a send has a few kilobytes: a longer body is not an answer of it and is not read further.
 ANSWER_BLOCK_SIZE = 16384
 MAX_ANSWER_SIZE = 2 ** 20
+# The addresses of this machine. An api_host with one of them, or with the name localhost, is a local Bot API
+# server: the proxy of the default proxy file is not used for it.
+LOOPBACK_NETWORKS = (ip_network('127.0.0.0/8'), ip_network('::1/128'))
 
 
 class _TokenFilter(logging.Filter):
@@ -423,12 +427,16 @@ class TelegramRequests:
         the system does it, before the connect timeout starts. A peer that sends its status line and
         headers byte by byte is limited only by the read timeout of every read. So is the body of
         a redirect (a 3xx answer with a Location header): requests reads it itself, whatever its size.
+        The check of a proxy that post() may make first (see post()) is not a part of the limit:
+        it has its own timeouts, and the limit starts after it.
         Default is Config.MAX_SEND_TIME.
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came (a read timeout, a connection closed without an answer). Telegram may have accepted such a request,
         so every repeat can post the message once more. Default is 1.
     :param api_host: Address of the Bot API server, for example of a local one: 'http://127.0.0.1:8081'.
-        Default is Config.API_HOST, read when the object is created.
+        Default is Config.API_HOST, read when the object is created. For an address of this machine
+        (localhost, 127.0.0.0/8 or ::1) the proxy of the default file ~/.telegram/proxy.json is not used:
+        it is there to reach Telegram. A proxy and a proxy_file that is a file are used for any address.
     :raises ValueError: If one of the five settings from max_request_attempts to unconfirmed_retries is not
         a number (a whole number for max_request_attempts and unconfirmed_retries), if interval is negative,
         or if timeout or max_send_time is not above zero.
@@ -466,6 +474,9 @@ class TelegramRequests:
         self.last_error: Optional[str] = None
         self.auth = Auth(token=token, chat_id=chat_id)
         self.tg_host = Str.delete_last_slash(str(api_host or self._API_HOST or Config.API_HOST))
+        # The proxy of the default proxy file is there to reach Telegram: it is not used for an api_host
+        # of this machine, where a local Bot API server listens
+        self._use_default_proxy_file = not self._is_local(api_host)
         self._proxy_source = (proxy, proxy_file)
         self.proxies: dict = self._get_proxies(proxy, proxy_file)
         _TOKEN_FILTER.add(self.auth.token)
@@ -492,7 +503,9 @@ class TelegramRequests:
         start, and kept in memory.
 
         Without a proxy, the proxy that the object was created with is asked for again: one that did not
-        answer then is used once it does. This check is made within max_send_time.
+        answer then is used once it does. This check is made before the time limit of the request starts:
+        max_send_time limits the send itself. The check makes a request at most once per
+        Config.PROXY_RECHECK_TIME seconds, with its own timeouts, Config.PROXY_CHECK_TIMEOUT.
 
         :param mode: Bot API method, e.g. 'sendMessage'.
         :param data: Form fields of the request.
@@ -516,13 +529,10 @@ class TelegramRequests:
         attempts = self.max_request_attempts if max_request_attempts is None else max_request_attempts
         max_attempts = self._count('max_request_attempts', attempts, self._DEFAULT_ATTEMPTS, 1)
         min_attempt_time = self._get_min_attempt_time()
-        start = time.monotonic()
-        deadline = start + self.max_send_time
         attempt, unconfirmed, last_error = 0, 0, 'no attempts were made'
 
         try:
             body, headers = self._encode_body(data, files)
-            body.deadline = deadline
             size = body.len
         except Exception as e:
             error = self._error_text(e)
@@ -531,6 +541,11 @@ class TelegramRequests:
             )
 
         self._recheck_proxy()
+        # The time limit starts after the proxy check, which has its own timeouts: a check that waits
+        # for a silent proxy longer than max_send_time must not leave the send without an attempt
+        start = time.monotonic()
+        deadline = start + self.max_send_time
+        body.deadline = deadline
         url = self._get_url(mode)
 
         if self._proxy_url_is_cut(url):
@@ -667,6 +682,9 @@ class TelegramRequests:
         answer then is taken once it does. A request is made only when the checker does not know the answer:
         it keeps a failed check for Config.PROXY_RECHECK_TIME seconds. Never raises: without a proxy
         the proxies stay as they are.
+
+        post() calls it before its time limit starts: the request of the check has its own timeouts,
+        Config.PROXY_CHECK_TIMEOUT, whatever max_send_time is.
         """
         if self.proxies:
             return
@@ -1279,8 +1297,38 @@ class TelegramRequests:
 
         return f"'{mode}' with files: {', '.join(names)}"
 
-    @staticmethod
-    def _get_proxies(proxy: Proxy = None, proxy_file: "True | str" = None) -> dict:
+    def _get_proxies(self, proxy: Proxy = None, proxy_file: "True | str" = None) -> dict:
+        """
+        Returns the proxies of `proxy` or, without it, of the proxy file, if the proxy answers.
+
+        For an api_host of this machine (see _is_local) the default proxy file is left out: only `proxy`
+        and a `proxy_file` that is a file give a proxy then. The constructor and every later post() ask
+        here, so the proxy of the default file does not come back with a re-check.
+        """
         if isinstance(proxy, Proxy):
             return proxy.configs
-        return ProxyFile(proxy_file).get_configs()
+        return ProxyFile(proxy_file, self._use_default_proxy_file).get_configs()
+
+    @staticmethod
+    def _is_local(api_host) -> bool:
+        """
+        Tells whether an address of a Bot API server is one of this machine: its host is localhost,
+        an address of 127.0.0.0/8 or ::1.
+
+        :param api_host: The address as it was given, or None.
+        :return: True for such an address. False for any other value, also for one that is not a url.
+        """
+        try:
+            host = (parse_url(str(api_host or '')).host or '').strip('[]').lower()
+        except ValueError:  # LocationParseError
+            return False
+
+        if host == 'localhost':
+            return True
+
+        try:
+            address = ip_address(host)
+        except ValueError:
+            return False
+
+        return any(address in network for network in LOOPBACK_NETWORKS)

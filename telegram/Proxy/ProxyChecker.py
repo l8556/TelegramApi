@@ -33,7 +33,12 @@ class ProxyChecker:
     def check(proxies: dict) -> bool:
         """
         Checks if the specified proxy server is reachable: any HTTP answer of the API host through it will do.
-        Redirects are not followed and the body of the answer is not read.
+        Redirects are not followed, and the check reads no body.
+
+        One body is read all the same: requests itself reads the body of a redirect (a 301, 302, 303, 307
+        or 308 answer with a Location header) before it returns the answer, whatever its size. Every read
+        of it is limited by the read timeout of Config.PROXY_CHECK_TIMEOUT, the whole body by nothing:
+        the check lasts as long as such a body keeps coming, and it fails if the body does not come.
 
         A check that was made and failed prints one line with the kind of the error. An answer that is
         already known is returned without a request and without a line.
@@ -104,7 +109,8 @@ class ProxyChecker:
     @staticmethod
     def _close(response) -> None:
         """
-        Closes the answer of the check, which is not read, and its connection. Never raises.
+        Closes the answer of the check and its connection. The check has not read its body: only requests
+        has, if the answer is a redirect (see check). Never raises.
         """
         try:
             response.close()

@@ -32,8 +32,8 @@ import requests
 import rich
 
 import telegram.Send.tools.telegram_request as request_module
-from conftest import TOKEN, CHAT_ID
-from telegram import Telegram
+from conftest import TOKEN, CHAT_ID, REAL_GET_PROXIES
+from telegram import Proxy, ProxyFile, Telegram
 from telegram.config import Config
 from telegram.Send.Document import Document
 from telegram.Send.Message import Message
@@ -1274,6 +1274,59 @@ def test_api_host_of_config_is_used_by_a_telegram_made_after_it_was_set(server, 
     assert tg.send_message('report') is True
 
     assert [request.path for request in server.requests] == [MESSAGE_PATH]
+
+
+@pytest.fixture
+def proxy_server(tmp_path, monkeypatch):
+    """
+    A second local server, which stands in for a proxy and for the API host that the proxy check asks.
+    Telegram() gets its real proxy wiring back (the conftest replaces it): it looks for the default proxy
+    file, which is in tmp_path and does not exist until a test writes it, and checks the proxy.
+
+    :return: The server. Its `proxy_file` is the path of the default proxy file.
+    """
+    srv = LocalServer()
+    srv.proxy_file = tmp_path / 'home' / '.telegram' / 'proxy.json'
+    monkeypatch.setattr(request_module.TelegramRequests, '_get_proxies', REAL_GET_PROXIES)
+    monkeypatch.setattr(ProxyFile, '_default_proxy_file', str(srv.proxy_file))
+    monkeypatch.setattr(request_module.Config, 'API_HOST', srv.url)
+    try:
+        yield srv
+    finally:
+        srv.close()
+
+
+def test_request_to_a_local_api_host_does_not_go_to_the_proxy_of_the_default_file(
+        server, proxy_server, tmp_path, capsys
+):
+    """
+    The machine has ~/.telegram/proxy.json with the proxy that reaches Telegram, and the Bot API server is
+    a local one, given as api_host. The request, which has the token in its url, goes to that server:
+    the proxy gets nothing, not even the request of its check.
+    """
+    config = {'login': 'user', 'password': 'proxy-password', 'ip': '127.0.0.1', 'port': proxy_server.port}
+    write_file(proxy_server.proxy_file, json.dumps(config).encode('utf-8'))
+    tg = make_telegram(server, tmp_path)
+
+    assert tg.send_message('report') is True
+
+    assert [request.path for request in server.requests] == [MESSAGE_PATH]
+    assert proxy_server.requests == []
+    assert tg.requests.proxies == {}
+    assert log_lines(capsys.readouterr().out) == []
+
+
+def test_request_to_a_local_api_host_goes_through_a_proxy_that_is_given(server, proxy_server, tmp_path, capsys):
+    """
+    A Proxy object is in force for any api_host: the proxy gets the request of its check and the message.
+    """
+    tg = make_telegram(server, tmp_path, proxy=Proxy(None, None, '127.0.0.1', proxy_server.port))
+
+    assert tg.send_message('report') is True
+
+    assert [request.path for request in proxy_server.requests] == [proxy_server.url + '/', server.url + MESSAGE_PATH]
+    assert server.requests == []
+    assert log_lines(capsys.readouterr().out) == ['|INFO| The message to Telegram will be sent via proxy']
 
 
 def test_media_group_of_25_paths_with_a_missing_and_an_empty_file(server, tmp_path, capsys):

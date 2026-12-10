@@ -204,6 +204,49 @@ def test_docstring_of_max_send_time_tells_that_an_upload_is_stopped(owner):
     assert 'one connect and one read timeout' in description
 
 
+@pytest.mark.parametrize('owner, sentence', [
+    (Telegram, 'The check of a proxy that did not answer (see proxy) comes before a request and is not a part of'),
+    (request_module.TelegramRequests, 'The check of a proxy that post() may make first (see post()) is not a part of'),
+    (request_module.TelegramRequests.post, 'This check is made before the time limit of the request starts'),
+], ids=['Telegram', 'TelegramRequests', 'post'])
+def test_docstring_tells_that_the_proxy_check_of_a_send_is_not_a_part_of_max_send_time(owner, sentence):
+    text = ' '.join(owner.__doc__.split())
+
+    assert sentence in text
+    assert 'within max_send_time' not in text
+
+
+def test_readme_tells_that_the_proxy_check_of_a_send_is_not_a_part_of_max_send_time():
+    assert (
+        'The check is made before the send, with its own timeouts: its time is not a part of `max_send_time`.'
+    ) in TEXT
+    assert (
+        '`max_send_time` limits the send itself: the check of a proxy that did not answer before '
+        '(see "Proxy Configuration") comes before the send and is not counted either.'
+    ) in TEXT
+
+
+def test_readme_tells_that_the_default_proxy_file_is_not_used_for_a_local_api_host():
+    assert (
+        'With an `api_host` on this machine (`localhost`, `127.x.x.x` or `::1`), such as a local Bot API server, '
+        '`~/.telegram/proxy.json` is not used, also not in place of a `proxy_file` that does not exist'
+    ) in TEXT
+    assert 'A `Proxy` object and an existing `proxy_file` are used for a local `api_host` too.' in TEXT
+
+
+@pytest.mark.parametrize('owner', [Telegram, request_module.TelegramRequests])
+def test_docstring_of_api_host_tells_that_the_default_proxy_file_is_not_used_for_a_local_address(owner):
+    text = ' '.join(owner.__doc__.split())
+    start = text.index(':param api_host:')
+    description = text[start:text.index(':raises ValueError:', start)]
+
+    assert (
+        'For an address of this machine (localhost, 127.0.0.0/8 or ::1) the proxy of the default file '
+        '~/.telegram/proxy.json is not used'
+    ) in description
+    assert 'A proxy and a proxy_file that is a file are used for any address.' in description
+
+
 @pytest.mark.parametrize('method', [Telegram.send_message, Telegram.send_document, Telegram.send_media_group])
 def test_docstring_of_a_send_method_tells_the_default_parse_mode_and_the_result(method):
     text = ' '.join(method.__doc__.split())

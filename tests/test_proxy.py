@@ -746,6 +746,60 @@ def test_file_is_looked_for_every_time(tmp_path, default_file, capsys):
     assert lines(capsys) == [not_found(path, str(default_file))]
 
 
+# ProxyFile: without the default file (use_default=False)
+
+@pytest.mark.parametrize('path', [None, '', b'', True], ids=['None', 'empty', 'empty-bytes', 'True'])
+def test_default_file_that_is_left_out_is_not_used_without_a_path(default_file, checker_post, json_reads, capsys, path):
+    write_json(default_file, CONFIG)
+
+    proxy_file = ProxyFile(path, use_default=False)
+
+    assert proxy_file._proxy_file is None
+    assert proxy_file.get_proxy() is None
+    assert proxy_file.get_configs() == {}
+    assert (lines(capsys), json_reads, checker_post.calls) == ([], [], [])
+
+
+def test_default_file_that_is_left_out_is_not_used_in_place_of_a_missing_path(
+        tmp_path, default_file, checker_post, json_reads, capsys
+):
+    """
+    The warning tells what happens: no proxy is used.
+    """
+    write_json(default_file, CONFIG)
+    missing = tmp_path / 'ci' / 'proxy.json'
+
+    for _ in range(2):
+        assert ProxyFile(missing, use_default=False).get_configs() == {}
+
+    assert (json_reads, checker_post.calls) == ([], [])
+    assert lines(capsys) == [not_found(str(missing))]
+
+
+def test_missing_path_is_reported_once_with_and_once_without_the_default_file(tmp_path, default_file, capsys):
+    """
+    The line tells what is used in place of the path, and that is not the same in the two cases.
+    """
+    write_json(default_file, CONFIG)
+    missing = str(tmp_path / 'missing.json')
+
+    for use_default in (True, False, True, False):
+        ProxyFile(missing, use_default)
+
+    assert lines(capsys) == [not_found(missing, str(default_file)), not_found(missing)]
+
+
+def test_explicit_existing_path_is_used_when_the_default_file_is_left_out(tmp_path, default_file, checker_post, capsys):
+    write_json(default_file, config_with(ip='10.9.9.9'))
+    path = write_json(tmp_path / 'my_proxy.json', CONFIG)
+
+    proxy_file = ProxyFile(path, False)
+
+    assert proxy_file._proxy_file == path
+    assert proxy_file.get_configs() == PROXIES
+    assert lines(capsys) == []
+
+
 # ProxyFile: get_proxy and get_configs
 
 def test_get_proxy_returns_the_proxy_of_the_file_without_a_request(tmp_path, checker_post, capsys):
@@ -1283,6 +1337,64 @@ def test_check_through_requests_does_not_wait_for_the_body_of_the_answer(
     assert lines(capsys) == []
 
 
+@pytest.fixture
+def body_reads(monkeypatch):
+    """
+    Records the answers whose body is read through requests.
+
+    :return: The list of their statuses.
+    """
+    statuses = []
+    iter_content = requests.Response.iter_content
+
+    def _iter_content(self, *args, **kwargs):
+        statuses.append(self.status_code)
+        return iter_content(self, *args, **kwargs)
+
+    monkeypatch.setattr(requests.Response, 'iter_content', _iter_content)
+    return statuses
+
+
+@pytest.mark.parametrize('answer, read', [
+    (b'HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 5\r\n\r\nmoved', [302]),
+    (b'HTTP/1.1 302 Found\r\nContent-Length: 5\r\n\r\nmoved', []),
+    (b'HTTP/1.1 200 OK\r\nLocation: /elsewhere\r\nContent-Length: 5\r\n\r\nmoved', []),
+], ids=['redirect', '302-without-Location', '200-with-Location'])
+def test_requests_reads_the_body_of_a_redirect_and_the_check_reads_no_body(
+        real_post, local_server, monkeypatch, body_reads, capsys, answer, read
+):
+    """
+    What the docstring of check() tells. The check itself reads no body. requests reads the body of
+    an answer that it could follow, a redirect status with a Location header, before it returns the answer:
+    also when it is told not to follow redirects and to leave the body (allow_redirects=False, stream=True).
+    """
+    server = local_server(answer)
+    monkeypatch.setattr(Config, 'API_HOST', 'http://127.0.0.1:{}'.format(server.port))
+    proxy_url = 'http://127.0.0.1:{}'.format(server.port)
+
+    assert ProxyChecker.check({'http': proxy_url, 'https': proxy_url}) is True
+    server.close()
+
+    assert body_reads == read
+    assert len(server.requests) == 1
+    assert lines(capsys) == []
+
+
+def test_docstring_of_check_tells_whose_body_is_read():
+    """
+    It said that the body of the answer is not read. That holds for the check, not for requests.
+    """
+    text = ' '.join(ProxyChecker.check.__doc__.split())
+
+    assert (
+        'requests itself reads the body of a redirect '
+        '(a 301, 302, 303, 307 or 308 answer with a Location header)'
+    ) in text
+    assert sorted(requests.models.REDIRECT_STATI) == [301, 302, 303, 307, 308]
+    assert 'the body of the answer is not read' not in text
+    assert 'which is not read' not in ' '.join(ProxyChecker._close.__doc__.split())
+
+
 # ProxyChecker: the errors
 
 CHECK_FAILURES = [
@@ -1685,6 +1797,29 @@ def test_post_checks_a_proxy_that_is_still_down_once_per_recheck_time(
     assert lines(capsys) == [unreachable()] * 4
 
 
+def test_post_is_sent_after_a_recheck_that_took_longer_than_max_send_time(
+        real_wiring, checker_post, send_post, clock, monkeypatch, capsys
+):
+    """
+    The proxy takes the connection and never answers: every check of it ends by its timeouts, later than
+    max_send_time of the object. The time limit of a send starts after the check, so the message goes directly.
+    """
+    monkeypatch.setattr(request_module.time, 'monotonic', clock.monotonic)  # one clock for the check and the send
+    checker_post.failing.add(PROXY_URL)
+    checker_post.duration = sum(Config.PROXY_CHECK_TIMEOUT)
+    proxy = Proxy('user', 'secret', '10.0.0.1', 3128)
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID, proxy=proxy, max_send_time=checker_post.duration / 2)
+
+    for _ in range(2):
+        clock.now += Config.PROXY_RECHECK_TIME
+        assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert send_post.proxies == [{}] * 2
+    assert checker_post.calls == [PROXIES] * 3  # the constructor and the two calls of post()
+    assert tg.last_error is None
+    assert lines(capsys) == [unreachable()] * 3
+
+
 def test_post_uses_a_default_proxy_file_written_after_the_object_was_created(
         real_wiring, default_file, checker_post, send_post, capsys
 ):
@@ -1752,4 +1887,168 @@ def test_post_does_not_send_through_a_proxy_whose_recheck_fails_with_an_unexpect
     assert tg.post('sendMessage', data=MESSAGE) is True
 
     assert send_post.proxies == [{}]
+    assert lines(capsys) == []
+
+
+# Telegram(api_host=...): the default proxy file is not used for a Bot API server on this machine
+
+LOCAL_HOST = 'http://127.0.0.1:8081'
+LOCAL_HOSTS = [
+    LOCAL_HOST, 'http://127.0.0.1:8081/', 'https://127.0.0.1', 'http://127.8.9.10:8081', 'http://127.255.255.254',
+    'http://localhost:8081', 'HTTP://LocalHost:8081/', 'http://[::1]:8081', 'http://[0:0:0:0:0:0:0:1]',
+]
+OTHER_HOSTS = [
+    None, '', 'https://api.telegram.org', 'http://10.0.0.5:8081', 'http://128.0.0.1:8081', 'http://126.255.255.255',
+    'http://bot-api.example:8081', 'http://127.0.0.1.example:8081', 'http://localhost.example:8081',
+    'http://[::2]:8081', 'http://[2001:db8::1]:8081', 'http://[::1', 'not an address',
+]
+
+
+@pytest.mark.parametrize('api_host', LOCAL_HOSTS)
+def test_default_proxy_file_is_not_used_for_an_api_host_of_this_machine(
+        real_wiring, default_file, checker_post, send_post, json_reads, clock, capsys, api_host
+):
+    """
+    ~/.telegram/proxy.json has the proxy that reaches Telegram. A Bot API server of this machine cannot be
+    reached through it, and the request would give the token to the proxy. The file is not read, no check
+    is made, and no later send brings the proxy back.
+    """
+    write_json(default_file, CONFIG)
+
+    tg = Telegram(TOKEN, CHAT_ID, api_host=api_host)
+
+    assert tg.requests.proxies == {}
+    assert tg.send_message('report') is True
+    clock.now += Config.PROXY_RECHECK_TIME
+    assert tg.send_message('report') is True
+
+    assert send_post.proxies == [{}, {}]
+    assert (json_reads, checker_post.calls) == ([], [])
+    assert lines(capsys) == []
+
+
+@pytest.mark.parametrize('api_host', OTHER_HOSTS)
+def test_default_proxy_file_is_used_for_any_other_api_host(real_wiring, default_file, checker_post, capsys, api_host):
+    """
+    Also for an address that cannot be told: only localhost, 127.0.0.0/8 and ::1 leave the file out.
+    """
+    write_json(default_file, CONFIG)
+
+    tg = Telegram(TOKEN, CHAT_ID, api_host=api_host)
+
+    assert tg.requests.proxies == PROXIES
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == []
+
+
+def test_default_proxy_file_is_used_when_the_local_address_is_the_api_host_of_config(
+        real_wiring, default_file, checker_post, send_post, monkeypatch, capsys
+):
+    """
+    Only the api_host argument leaves the file out. With Config.API_HOST the proxy check asks the same
+    address through the proxy, so a proxy that passes it does reach that server.
+    """
+    monkeypatch.setattr(Config, 'API_HOST', LOCAL_HOST)
+    write_json(default_file, CONFIG)
+
+    tg = Telegram(TOKEN, CHAT_ID)
+
+    assert (tg.requests.tg_host, tg.requests.proxies) == (LOCAL_HOST, PROXIES)
+    assert tg.send_message('report') is True
+    assert send_post.proxies == [PROXIES]
+    assert [url for url, _ in checker_post.requests] == [LOCAL_HOST + '/']
+    assert lines(capsys) == [VIA_PROXY]
+
+
+def test_proxy_object_is_used_for_an_api_host_of_this_machine(
+        real_wiring, default_file, checker_post, send_post, capsys
+):
+    write_json(default_file, config_with(ip='10.9.9.9'))
+    proxy = Proxy('user', 'secret', '10.0.0.1', 3128)
+
+    tg = Telegram(TOKEN, CHAT_ID, proxy=proxy, api_host=LOCAL_HOST)
+
+    assert tg.requests.proxies == PROXIES
+    assert tg.send_message('report') is True
+    assert send_post.proxies == [PROXIES]
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == [VIA_PROXY]
+
+
+def test_proxy_object_that_did_not_answer_is_asked_for_again_for_an_api_host_of_this_machine(
+        real_wiring, checker_post, send_post, clock, capsys
+):
+    checker_post.failing.add(PROXY_URL)
+    tg = Telegram(TOKEN, CHAT_ID, proxy=Proxy('user', 'secret', '10.0.0.1', 3128), api_host=LOCAL_HOST)
+    assert tg.requests.proxies == {}
+    checker_post.failing.clear()  # the proxy is up again
+    clock.now += Config.PROXY_RECHECK_TIME
+
+    assert tg.send_message('report') is True
+
+    assert send_post.proxies == [PROXIES]
+    assert lines(capsys) == [unreachable(), VIA_PROXY]
+
+
+def test_proxy_file_that_is_given_is_used_for_an_api_host_of_this_machine(
+        real_wiring, tmp_path, default_file, checker_post, send_post, capsys
+):
+    write_json(default_file, config_with(ip='10.9.9.9'))
+    path = write_json(tmp_path / 'ci' / 'proxy.json', CONFIG)
+
+    tg = Telegram(TOKEN, CHAT_ID, proxy_file=path, api_host=LOCAL_HOST)
+
+    assert tg.requests.proxies == PROXIES
+    assert tg.send_message('report') is True
+    assert send_post.proxies == [PROXIES]
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == [VIA_PROXY]
+
+
+def test_missing_proxy_file_is_not_replaced_by_the_default_file_for_an_api_host_of_this_machine(
+        real_wiring, tmp_path, default_file, checker_post, send_post, json_reads, capsys
+):
+    """
+    The line about the missing file says that no proxy is used, and it is printed once.
+    """
+    write_json(default_file, CONFIG)
+    missing = tmp_path / 'ci' / 'proxy.json'
+
+    tg = Telegram(TOKEN, CHAT_ID, proxy_file=missing, api_host=LOCAL_HOST)
+
+    assert tg.requests.proxies == {}
+    assert tg.send_message('report') is True
+    assert tg.send_message('report') is True
+    assert send_post.proxies == [{}, {}]
+    assert (json_reads, checker_post.calls) == ([], [])
+    assert lines(capsys) == [not_found(str(missing))]
+
+
+def test_named_proxy_file_written_later_is_used_for_an_api_host_of_this_machine(
+        real_wiring, tmp_path, default_file, checker_post, send_post, capsys
+):
+    write_json(default_file, config_with(ip='10.9.9.9'))
+    path = tmp_path / 'ci' / 'proxy.json'
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID, proxy_file=str(path), api_host=LOCAL_HOST)
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    write_json(path, CONFIG)
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert send_post.proxies == [{}, PROXIES]
+    assert checker_post.calls == [PROXIES]
+    assert lines(capsys) == [not_found(str(path)), VIA_PROXY]
+
+
+def test_default_proxy_file_written_later_is_not_used_for_an_api_host_of_this_machine(
+        real_wiring, default_file, checker_post, send_post, json_reads, capsys
+):
+    tg = TelegramRequests(token=TOKEN, chat_id=CHAT_ID, api_host=LOCAL_HOST)
+
+    assert tg.post('sendMessage', data=MESSAGE) is True
+    write_json(default_file, CONFIG)
+    assert tg.post('sendMessage', data=MESSAGE) is True
+
+    assert send_post.proxies == [{}, {}]
+    assert (json_reads, checker_post.calls) == ([], [])
     assert lines(capsys) == []

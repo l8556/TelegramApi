@@ -30,7 +30,8 @@ class Config:
     # Time limit of one TelegramRequests.post() call with all retries, in seconds. It is checked between attempts
     # (the timeouts of an attempt are cut to the time left, and a retry needs enough time left to get its answer),
     # before every block of an upload (an upload that is still going on when the time has passed is stopped)
-    # and while the body of the answer is read.
+    # and while the body of the answer is read. The check of a proxy that did not answer, which post() may make
+    # first, is not a part of it: the limit starts after the check.
     MAX_SEND_TIME: int = 600
     PROXY_CHECK_TIMEOUT: tuple = (10, 10) # (connect, read) timeouts of the proxy check, in seconds
     # A proxy that failed its check is not checked again for this many seconds: requests go without it meanwhile.

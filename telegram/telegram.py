@@ -23,9 +23,11 @@ class Telegram:
         Default is system temporary directory.
     :param proxy: Proxy settings for HTTP connections: a Proxy object. The proxy is checked with one request
         when the object is created. While it does not answer, requests are sent without it, and every send
-        asks for it again.
+        asks for it again: the check is repeated before a send, at most once per Config.PROXY_RECHECK_TIME
+        seconds, with its own timeouts (Config.PROXY_CHECK_TIMEOUT).
     :param proxy_file: Path to a JSON file containing proxy settings (see ProxyFile). It is used when no proxy
         is given. Default is None: ~/.telegram/proxy.json, which is also used when the path is not a file.
+        With an api_host of this machine ~/.telegram/proxy.json is not used in either case: see api_host.
     :param max_request_attempts: Maximum number of attempts to send one request. Default is 10.
     :param interval: Interval between retries in seconds. Default is 5 seconds.
     :param timeout: Timeout of one request: (connect, read) in seconds or one number for both.
@@ -37,12 +39,15 @@ class Telegram:
         for every chunk of its files and one more for its full caption when that is sent after the group
         (see send_media_group), each with its own limit. A socket wait that has begun is not cut short:
         a request can end later than the limit by one connect and one read timeout.
-        Default is Config.MAX_SEND_TIME.
+        The check of a proxy that did not answer (see proxy) comes before a request and is not a part of
+        the limit. Default is Config.MAX_SEND_TIME.
     :param unconfirmed_retries: How many times a request is sent again after it was sent in full and no answer
         came. Telegram may have accepted such a request, so every repeat can post the message once more.
         Default is 1.
     :param api_host: Address of the Bot API server, for example of a local one: 'http://127.0.0.1:8081'.
-        Default is Config.API_HOST.
+        Default is Config.API_HOST. For an address of this machine (localhost, 127.0.0.0/8 or ::1)
+        the proxy of the default file ~/.telegram/proxy.json is not used: it is there to reach Telegram.
+        A proxy and a proxy_file that is a file are used for any address.
     :raises ValueError: If one of the five settings from max_request_attempts to unconfirmed_retries is not
         a number (a whole number for max_request_attempts and unconfirmed_retries), if interval is negative,
         or if timeout or max_send_time is not above zero.

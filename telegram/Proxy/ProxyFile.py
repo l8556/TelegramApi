@@ -24,16 +24,20 @@ class ProxyFile:
 
     :param path: Optional. Path to the JSON file: str, bytes or os.PathLike. Without it, or when it is not a file,
         the default file ~/.telegram/proxy.json is used.
+    :param use_default: False to leave the default file out: without a path, or when it is not a file,
+        there is no proxy. Default is True.
     """
 
     _default_proxy_file = join(expanduser('~'), '.telegram', 'proxy.json')
     _KEYS = ('login', 'password', 'ip', 'port')
     _reported = set()  # The keys of the warnings that were printed: each one is printed once per process
 
-    def __init__(self, path: "str | bytes | os.PathLike | None" = None):
-        self._proxy_file = self._get_proxy_file(path)
+    def __init__(self, path: "str | bytes | os.PathLike | None" = None, use_default: bool = True):
+        self._proxy_file = self._get_proxy_file(path, use_default)
 
-    def _get_proxy_file(self, path: "str | bytes | os.PathLike | None" = None) -> Optional[str]:
+    def _get_proxy_file(
+            self, path: "str | bytes | os.PathLike | None" = None, use_default: bool = True
+    ) -> Optional[str]:
         """
         Retrieves the path to the proxy configuration JSON file.
 
@@ -43,6 +47,7 @@ class ProxyFile:
         the warning names it by its repr().
 
         :param path: Optional. Path to the JSON file containing proxy configurations.
+        :param use_default: False if the default file must not be taken: it is not looked for.
         :return: Path to the proxy configuration file, or None if not found.
         """
         try:
@@ -54,11 +59,11 @@ class ProxyFile:
         if is_file:
             return path
 
-        default_file = self._default_proxy_file if isfile(self._default_proxy_file) else None
+        default_file = self._default_proxy_file if use_default and isfile(self._default_proxy_file) else None
 
         if path:
             self._warn(
-                ('not found', path),
+                ('not found', path, bool(use_default)),
                 f"|WARNING| Proxy configuration file not found: {path}. "
                 + (f"The default file is used: {default_file}" if default_file else "No proxy is used.")
             )
